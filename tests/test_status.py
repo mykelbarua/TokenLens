@@ -138,6 +138,34 @@ class TestStatus(TlTest):
         self.assertIn("cache-only", plain)
         self.assertIn("Today", plain)
 
+    def test_top_model_lines_never_show_agent_names(self):
+        """No agent name may appear in the models list; a session with no
+        model recorded renders 'unknown (no model recorded)', never the
+        agent name (the old 'hermes as a model' bug)."""
+        day = self.today()
+        self.seed()
+        self.cache.replace_usage(
+            "hermes", "/fake/hermes.db",
+            {
+                ("s1", "GLM-5.3-Flash", day): (300, 30, 50, 5, 7, 390, 1),
+                ("s3", "(unknown)", day): (200, 20, 0, 0, 0, 220, 1),
+            },
+            hours={f"{day}T{time.localtime().tm_hour:02d}": (425, 2)})
+        argos = self.run_status("--argos")
+        top = [l for l in argos.splitlines()
+               if l.startswith("--Top model")]
+        self.assertTrue(top)
+        for l in top:
+            body = l.split(":", 1)[1]
+            self.assertNotIn("hermes", body)
+            self.assertNotIn("zcode", body)
+            self.assertNotIn("opencode", body)
+        self.assertTrue(any("unknown (no model recorded)" in l
+                            for l in self.run_status().splitlines()))
+        self.assertNotIn("(unknown)", argos)  # bare placeholder gone
+        self.assertTrue(any(l.startswith("--Top model today: GLM-5.3-Flash")
+                            for l in top))
+
     def test_argos_format(self):
         self.seed()
         lines = self.run_status("--argos").splitlines()

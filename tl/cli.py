@@ -217,7 +217,7 @@ def cmd_today(args):
             cur_agent = agent
             a = next(x for x in agents if x[0] == agent)
             print(f"{agent:<10} {a[2]:>13,} · {_sess(a[1])}")
-        print(f"  {_trunc(model, 26):<26} {tot:>12,} · {nsess:>2} sess ·"
+        print(f"  {_trunc(_model_label(model), 30):<30} {tot:>12,} · {nsess:>2} sess ·"
               f" in {i:>11,} · out {o:>10,} · cr {cr:>12,} · cw {cw:>9,}"
               f" · rsn {r:>10,}")
     print()
@@ -253,7 +253,7 @@ def cmd_sessions(args):
         else:
             days = f"{d0}..{d1}"
         print(f"{n:>2}  {agent:<9} {_trunc(sid, 18):<18}"
-              f" {_trunc(model, 24):<24} {days:<13} {tot:>11,}"
+              f" {_trunc(_model_label(model), 26):<26} {days:<13} {tot:>11,}"
               f" {i:>10,} {o:>9,} {cr:>11,} {cw:>7,} {r:>9,}")
     cache.close()
     return 0
@@ -270,6 +270,14 @@ def _human(n):
     if n >= 1_000:
         return f"{n / 1e3:.1f}k"
     return str(n)
+
+
+def _model_label(model):
+    """Display label for a model row. A missing model (collector wrote
+    '(unknown)') is never shown as an agent or a bare placeholder —
+    honest 'no model recorded' text instead."""
+    return ("unknown (no model recorded)"
+            if model in ("(unknown)", "unknown", "", None) else model)
 
 
 def _age_s(ts):
@@ -803,11 +811,12 @@ def cmd_status(args):
                             ("Top model 30d", top_model_30, w_30[0])):
             if tm:
                 share = tm[0][2] / tot * 100 if tot else 0
-                print(f"--{wl}: {_esc(_trunc(tm[0][0], 26))} "
+                print(f"--{wl}: {_esc(_trunc(_model_label(tm[0][0]), 32))} "
                       f"{_human(tm[0][2])} ({share:.0f}%)")
         if biggest:
             print(f"--Biggest session today: {_human(biggest[3])} · "
-                  f"{_esc(biggest[0])} · {_esc(_trunc(biggest[2], 20))}")
+                  f"{_esc(biggest[0])} · "
+                  f"{_esc(_trunc(_model_label(biggest[2]), 20))}")
             print("----duration unavailable in cache")
         if summary["total"] > 0:
             print(f"--Today → {_human(m_today)}: {_bar(m_today_pct, 100)} "
@@ -867,7 +876,7 @@ def cmd_status(args):
         for m in models_by_agent.get(agent, []):
             if m["total"] <= 0:
                 continue
-            print(f"    {_trunc(m['model'], 30):<30} {m['total']:>15,}"
+            print(f"    {_trunc(_model_label(m['model']), 30):<30} {m['total']:>15,}"
                   f" · {m['sessions']:>4} sessions")
     print("Agents 7d:")
     for agent, nsess, atot, _dy in ag7:

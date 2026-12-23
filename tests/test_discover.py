@@ -1,0 +1,65 @@
+"""Discovery tests: fake HOME trees, found + missing reporting."""
+import os
+import unittest
+
+from tl import discover
+
+
+class TestDiscover(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory(prefix="tokenlens-home-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = self.tmp.name
+
+    def touch(self, rel):
+        p = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("")
+        return p
+
+    def test_finds_all_sources(self):
+        self.touch(".hermes/state.db")
+        self.touch(".hermes/profiles/p1/state.db")
+        self.touch(".zcode/cli/db/db.sqlite")
+        self.touch(".local/share/opencode/opencode.db")
+        self.touch(".local/share/opencode/opencode-.db")
+        os.makedirs(os.path.join(self.home, ".config/opencode"), exist_ok=True)
+        srcs = discover.all_sources(self.home)
+        agents = [a for a, _ in srcs]
+        self.assertEqual(agents.count("hermes"), 2)
+        self.assertEqual(agents.count("zcode"), 1)
+        self.assertEqual(agents.count("opencode"), 2)
+        # order: hermes, zcode, opencode
+        self.assertEqual(agents[:3], ["hermes", "hermes", "zcode"])
+
+    def test_empty_home_reports_missing(self):
+        srcs = discover.all_sources(self.home)
+        self.assertEqual(srcs, [])
+        missing = {a for a, _, _ in discover.expected_but_missing(self.home)}
+        self.assertEqual(missing, {"hermes", "zcode", "opencode"})
+
+    def test_partial_home(self):
+        self.touch(".hermes/state.db")
+        self.assertEqual(discover.zcode_dbs(self.home), [])
+        self.assertEqual(discover.opencode_dbs(self.home), [])
+        self.assertEqual(len(discover.hermes_dbs(self.home)), 1)
+        # hermes main DB found; only the (informational) profiles-glob note remains
+        missing = {a for a, _, _ in discover.expected_but_missing(self.home)}
+        self.assertEqual(missing, {"hermes", "zcode", "opencode"})
+        hermes_notes = [w for a, _, w in discover.expected_but_missing(self.home)
+                        if a == "hermes"]
+        self.assertEqual(hermes_notes, ["no profile DBs (glob empty)"])
+
+    def test_deleted_profile_dir_ignored(self):
+        self.touch(".hermes/state.db")
+        # .deleted is a hidden dir; glob skips it, and the explicit guard
+        # covers programs that enumerate it.
+        self.touch(".hermes/profiles/.deleted/state.db")
+        dbs = discover.hermes_dbs(self.home)
+        self.assertEqual(len(dbs), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

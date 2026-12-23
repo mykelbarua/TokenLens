@@ -1,0 +1,316 @@
+"""Per-agent scanners. Read token columns ONLY — never body/content columns.
+
+Accounting rules and their proof live in FINDINGS.md:
+- hermes:    session_model_usage ledger (append-only deltas); input already
+             NET of cache; reasoning is a subset of output (not added).
+- zcode:     model_usage per-request rows; input GROSS of cache_read ->
+             subtract; reasoning is a subset of output (not added).
+- opencode:  session_v2 / legacy session table; cumulative per session ->
+             delta tracking; all five counters independent (reasoning added).
+"""
+import json
+import time
+
+from .db import ro_open
+
+BATCH = 2000
+PROGRESS_EVERY = 5000
+UNKNOWN = "(unknown)"
+
+# Canonical counter order everywhere: (input, output, cache_read,
+# cache_write, reasoning).
+
+HERMES_TABLE = "session_model_usage"
+HERMES_NEED = ["session_id", "model", "input_tokens", "output_tokens",
+               "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
+               "first_seen", "last_seen"]
+
+ZCODE_TABLE = "model_usage"
+ZCODE_NEED = ["session_id", "model_id", "input_tokens", "output_tokens",
+              "reasoning_tokens", "cache_creation_input_tokens",
+              "cache_read_input_tokens", "started_at"]
+
+OPENCODE_TABLES = ("session_v2", "session")
+OPENCODE_NEED = ["id", "model", "tokens_input", "tokens_output",
+                 "tokens_cache_read", "tokens_cache_write", "tokens_reasoning",
+                 "time_created", "time_updated"]
+
+
+class SchemaError(Exception):
+    """Source DB lacks the tables/columns TokenLens accounts from."""
+
+
+class ScanStats:
+    def __init__(self):
+        self.rows = 0
+        self.anomalies = {}
+        self.notes = None
+
+    def bump(self, name, n=1):
+        self.anomalies[name] = self.anomalies.get(name, 0) + n
+
+    @property
+    def anomaly_text(self):
+        return ", ".join(f"{k}={v}" for k, v in sorted(self.anomalies.items()))
+
+
+def day_of(epoch, ms=False):
+    """Local calendar day for an epoch timestamp (seconds, or millis if ms)."""
+    if epoch is None:
+        return time.strftime("%Y-%m-%d", time.localtime())
+    ts = float(epoch) / 1000.0 if ms else float(epoch)
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def _ints(values):
+    return [0 if v is None else int(v) for v in values]
+
+
+def parse_model(raw):
+    """OpenCode stores model as JSON {"id":...,"providerID":...}; tolerate plain/NULL."""
+    if raw is None:
+        return UNKNOWN
+    s = str(raw).strip()
+    if not s:
+        return UNKNOWN
+    if s.startswith("{"):
+        try:
+            mid = json.loads(s).get("id")
+            if mid:
+                return str(mid)
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return s
+
+
+def _table_names(con):
+    return {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _columns(con, table):
+    return {r[1] for r in con.execute(f"PRAGMA table_info('{table}')")}
+
+
+def check_schema(agent, path):
+    """(ok, detail, counts) — doctor support. Read-only."""
+    con = ro_open(path)
+    try:
+        names = _table_names(con)
+        if agent == "hermes":
+            if HERMES_TABLE not in names:
+                return False, f"no {HERMES_TABLE} table", {}
+            missing = [c for c in HERMES_NEED
+                       if c not in _columns(con, HERMES_TABLE)]
+            if missing:
+                return False, f"missing columns: {missing}", {}
+            counts = {"ledger_rows": con.execute(
+                f"SELECT COUNT(*) FROM {HERMES_TABLE}").fetchone()[0]}
+            if "sessions" in names:
+                counts["sessions"] = con.execute(
+                    "SELECT COUNT(*) FROM sessions").fetchone()[0]
+            return True, (f"{HERMES_TABLE} {len(HERMES_NEED)}/"
+                          f"{len(HERMES_NEED)} columns"), counts
+        if agent == "zcode":
+            if ZCODE_TABLE not in names:
+                return False, f"no {ZCODE_TABLE} table", {}
+            missing = [c for c in ZCODE_NEED
+                       if c not in _columns(con, ZCODE_TABLE)]
+            if missing:
+                return False, f"missing columns: {missing}", {}
+            counts = {"model_usage": con.execute(
+                f"SELECT COUNT(*) FROM {ZCODE_TABLE}").fetchone()[0]}
+            if "session" in names:
+                counts["session"] = con.execute(
+                    "SELECT COUNT(*) FROM session").fetchone()[0]
+            return True, (f"{ZCODE_TABLE} {len(ZCODE_NEED)}/"
+                          f"{len(ZCODE_NEED)} columns"), counts
+        if agent == "opencode":
+            table = next((t for t in OPENCODE_TABLES if t in names), None)
+            if table is None:
+                return False, "no session_v2/session table", {}
+            missing = [c for c in OPENCODE_NEED
+                       if c not in _columns(con, table)]
+            if missing:
+                return False, f"missing columns: {missing}", {}
+            counts = {"table": table,
+                      "rows": con.execute(
+                          f"SELECT COUNT(*) FROM {table}").fetchone()[0]}
+            note = " (legacy schema)" if table == "session" else ""
+            return True, f"{table}{note} {len(OPENCODE_NEED)}/" \
+                         f"{len(OPENCODE_NEED)} columns", counts
+        return False, f"unknown agent {agent}", {}
+    finally:
+        con.close()
+
+
+def scan_hermes(cache, path, progress=None):
+    """Full re-aggregation of the append-only ledger (stateless, idempotent).
+
+    input is already NET of cache; reasoning is a subset of output, so
+    total = input + output + cache_read + cache_write (FINDINGS section 1).
+    """
+    stats = ScanStats()
+    con = ro_open(path)
+    try:
+        cur = con.execute(
+            "SELECT session_id, model, input_tokens, output_tokens,"
+            " cache_read_tokens, cache_write_tokens, reasoning_tokens,"
+            " COALESCE(last_seen, first_seen)"
+            f" FROM {HERMES_TABLE}")
+        agg = {}
+        last_report = 0
+        while True:
+            rows = cur.fetchmany(BATCH)
+            if not rows:
+                break
+            for sid, model, i, o, cr, cw, r, seen in rows:
+                stats.rows += 1
+                if None in (i, o, cr, cw, r):
+                    stats.bump("null_counters")
+                i, o, cr, cw, r = _ints((i, o, cr, cw, r))
+                if i < 0 or o < 0 or cr < 0 or cw < 0 or r < 0:
+                    stats.bump("negative_counters")
+                    i, o, cr, cw, r = (max(0, i), max(0, o), max(0, cr),
+                                       max(0, cw), max(0, r))
+                key = (sid if sid is not None else UNKNOWN,
+                       model if model else UNKNOWN, day_of(seen))
+                a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
+                a[0] += i
+                a[1] += o
+                a[2] += cr
+                a[3] += cw
+                a[4] += r
+                a[5] += 1
+            if progress and stats.rows // PROGRESS_EVERY > last_report:
+                last_report = stats.rows // PROGRESS_EVERY
+                progress(f"  hermes … {stats.rows} ledger rows")
+        out = {}
+        for key, (i, o, cr, cw, r, ev) in agg.items():
+            total = i + o + cr + cw  # reasoning NOT added: subset of output
+            out[key] = (i, o, cr, cw, r, total, ev)
+        cache.replace_usage("hermes", path, out)
+        return stats
+    finally:
+        con.close()
+
+
+def scan_zcode(cache, path, progress=None):
+    """Full re-aggregation of per-request rows (stateless, idempotent).
+
+    input is GROSS of cache_read -> net_input = input - cache_read (clamped);
+    reasoning is a subset of output, so
+    total = net_input + cache_read + cache_write + output (FINDINGS section 2).
+    """
+    stats = ScanStats()
+    con = ro_open(path)
+    try:
+        cur = con.execute(
+            "SELECT session_id, model_id, input_tokens, output_tokens,"
+            " reasoning_tokens, cache_creation_input_tokens,"
+            " cache_read_input_tokens, started_at"
+            f" FROM {ZCODE_TABLE}")
+        agg = {}
+        last_report = 0
+        while True:
+            rows = cur.fetchmany(BATCH)
+            if not rows:
+                break
+            for sid, model, i, o, r, cw, cr, started in rows:
+                stats.rows += 1
+                if None in (i, o, r, cw, cr):
+                    stats.bump("null_counters")
+                i, o, r, cw, cr = _ints((i, o, r, cw, cr))
+                if min(i, o, r, cw, cr) < 0:
+                    stats.bump("negative_counters")
+                    i, o, r, cw, cr = (max(0, i), max(0, o), max(0, r),
+                                       max(0, cw), max(0, cr))
+                net = i - cr
+                if net < 0:
+                    stats.bump("net_input_negative")
+                    net = 0
+                key = (sid if sid is not None else UNKNOWN,
+                       model if model else UNKNOWN, day_of(started, ms=True))
+                a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
+                a[0] += net
+                a[1] += o
+                a[2] += cr
+                a[3] += cw
+                a[4] += r
+                a[5] += 1
+            if progress and stats.rows // PROGRESS_EVERY > last_report:
+                last_report = stats.rows // PROGRESS_EVERY
+                progress(f"  zcode … {stats.rows} requests")
+        out = {}
+        for key, (i, o, cr, cw, r, ev) in agg.items():
+            total = i + cr + cw + o  # = gross input + output
+            out[key] = (i, o, cr, cw, r, total, ev)
+        cache.replace_usage("zcode", path, out)
+        return stats
+    finally:
+        con.close()
+
+
+def scan_opencode(cache, path, progress=None):
+    """Delta-tracked scan of the cumulative session store.
+
+    All five counters are independent -> total = sum of all five.
+    First sight attributes the full cumulative to date(time_created);
+    later scans add max(0, now - seen) to date(time_updated) (FINDINGS §3).
+    """
+    stats = ScanStats()
+    con = ro_open(path)
+    try:
+        names = _table_names(con)
+        table = next((t for t in OPENCODE_TABLES if t in names), None)
+        if table is None:
+            raise SchemaError("no session_v2/session table")
+        missing = [c for c in OPENCODE_NEED if c not in _columns(con, table)]
+        if missing:
+            raise SchemaError(f"missing columns: {missing}")
+        seen = cache.all_seen("opencode", path)
+        now = time.time()
+        n_first = n_grew = n_same = 0
+        cur = con.execute(
+            f"SELECT id, model, tokens_input, tokens_output, tokens_cache_read,"
+            f" tokens_cache_write, tokens_reasoning,"
+            f" COALESCE(time_created, time_updated), time_updated FROM {table}")
+        last_report = 0
+        while True:
+            rows = cur.fetchmany(BATCH)
+            if not rows:
+                break
+            for sid, model, i, o, cr, cw, r, created, updated in rows:
+                stats.rows += 1
+                counters = tuple(_ints((i, o, cr, cw, r)))
+                model = parse_model(model)
+                sid = sid if sid is not None else UNKNOWN
+                prev = seen.get((sid, model))
+                if prev is None:
+                    deltas = counters
+                    day = day_of(created, ms=True)
+                    n_first += 1
+                else:
+                    base = prev[0]
+                    if any(c < b for c, b in zip(counters, base)):
+                        stats.bump("counter_resets")
+                    deltas = tuple(max(0, c - b)
+                                   for c, b in zip(counters, base))
+                    day = day_of(updated, ms=True)
+                    if any(deltas):
+                        n_grew += 1
+                    else:
+                        n_same += 1
+                if any(deltas):
+                    cache.add_usage_delta("opencode", path, (sid, model, day),
+                                          deltas)
+                cache.set_seen("opencode", path, sid, model, counters, now)
+            if progress and stats.rows // PROGRESS_EVERY > last_report:
+                last_report = stats.rows // PROGRESS_EVERY
+                progress(f"  opencode … {stats.rows} sessions")
+        cache.commit()
+        stats.notes = (f"{n_first} first-sight, {n_grew} grew,"
+                       f" {n_same} unchanged")
+        return stats
+    finally:
+        con.close()

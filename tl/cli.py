@@ -6,7 +6,7 @@ import re
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from . import discover
 from .cache import Cache
@@ -295,13 +295,54 @@ def _sess(n):
     return f"{n} session" if n == 1 else f"{n} sessions"
 
 
+def _bar(v, vmax, width=10):
+    """Fixed-width bar scaled to the max value; all-empty when vmax == 0.
+    Clamped to [0, width] so pathological inputs can't break the column."""
+    filled = int(round(width * v / vmax)) if vmax > 0 else 0
+    filled = min(width, max(0, filled))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _day_label(day_str):
+    return date.fromisoformat(day_str).strftime("%a %d")
+
+
+def _hhmm(ts):
+    return time.strftime("%H:%M", time.localtime(ts)) if ts else "--:--"
+
+
+def _days_note(days):
+    """Honest label when an agent has <30 days of data in the window."""
+    return "" if days >= 30 else \
+        f" ({days} day{'s' if days != 1 else ''} of data)"
+
+
 def cmd_status(args):
     """Cache-only status for top-bar extensions. Never opens an agent DB,
-    never scans. Totals come from SQLite SUM/GROUP BY (cache.day_summary)."""
+    never scans. Every total is a SQLite SUM/GROUP BY aggregate — rows are
+    never fetched and looped over in Python."""
     t0 = time.monotonic()
     cache = Cache(cache_path())
-    day = time.strftime("%Y-%m-%d", time.localtime())
+    today_d = date.today()
+    day = today_d.strftime("%Y-%m-%d")
+    yday = (today_d - timedelta(days=1)).strftime("%Y-%m-%d")
+    start7 = (today_d - timedelta(days=6)).strftime("%Y-%m-%d")
+    start30 = (today_d - timedelta(days=29)).strftime("%Y-%m-%d")
+
     summary = cache.day_summary(day)
+    w_yday = cache.window_totals(yday, yday)
+    w_7 = cache.window_totals(start7, day)
+    w_30 = cache.window_totals(start30, day)
+    daily7 = dict(cache.daily_totals(start7, day))
+    daily30 = dict(cache.daily_totals(start30, day))
+    ag7 = cache.agent_window_totals(start7, day)
+    ag30 = cache.agent_window_totals(start30, day)
+    hist = {r[0]: r for r in cache.history()}
+    days7 = [(today_d - timedelta(days=i)).strftime("%Y-%m-%d")
+             for i in range(0, 7)]             # newest first (Argos shape)
+    days30 = [(today_d - timedelta(days=i)).strftime("%Y-%m-%d")
+              for i in range(0, 30)]
+
     states = _source_states(cache)
     last_scan = cache.last_scan_at()
     age = _age_s(last_scan)
@@ -332,6 +373,26 @@ def cmd_status(args):
                 timespec="seconds"),
             "total": summary["total"],
             "sessions": summary["sessions"],
+            "windows": {
+                "today": {"start": day, "total": summary["total"],
+                          "sessions": summary["sessions"]},
+                "yesterday": {"start": yday, "total": w_yday[0],
+                              "sessions": w_yday[1]},
+                "days7": {"start": start7, "total": w_7[0],
+                          "sessions": w_7[1]},
+                "days30": {"start": start30, "total": w_30[0],
+                           "sessions": w_30[1]},
+            },
+            "daily7": [{"day": d, "total": daily7.get(d, 0)}
+                       for d in reversed(days7)],       # chronological
+            "daily30": [{"day": d, "total": daily30.get(d, 0)}
+                        for d in reversed(days30)],
+            "agents7": [{"agent": a, "sessions": n, "total": t, "days": dy}
+                        for a, n, t, dy in ag7],
+            "agents30": [{"agent": a, "sessions": n, "total": t, "days": dy}
+                         for a, n, t, dy in ag30],
+            "history": {a: {"earliest": r[1], "latest": r[2], "days": r[3]}
+                        for a, r in hist.items()},
             "agents": [
                 {"agent": name,
                  "total": today_agents[name][2] if name in today_agents else 0,
@@ -357,55 +418,106 @@ def cmd_status(args):
         return 0
 
     if args.argos:
-        # Argos (p-e-w/argos) / BitBar plugin format: button line(s) above
-        # the first '---' separator, dropdown items below, '--' = submenu.
-        # Button text = compact number only ("299.3M"); stale is marked by
-        # color on the button + a red STALE item in the dropdown.
+        # Argos (p-e-w/argos) / BitBar plugin format. Button = compact today
+        # total only. Dropdown: summary | daily bars | agent splits | footer.
+        # '--' = level-1 submenu, '----' = level-2 (verified against Argos
+        # utilities.js parseLine: menuLevel = leadingDashes / 2).
+        # 'unescape=false' disables Argos whitespace-compression so columns
+        # stay aligned; 'font=monospace' on bar lines. Stale: amber button +
+        # red STALE item. Zero-agent lines hidden (SQL only returns agents
+        # with rows in the window).
         button = _human(summary["total"])
         if stale:
             button += " | color=#e5a50a"
         print(button)
         print("---")
-        print(f"Today: {summary['total']:,} tokens"
-              f" · {_sess(summary['sessions'])}")
-        for name in agent_names:
-            a = today_agents.get(name)
-            print(f"{_clean(name)} — {(a[2] if a else 0):,}"
-                  f" · {_sess(a[1] if a else 0)}")
-            for m in models_by_agent.get(name, []):
-                print(f"--{_clean(m['model'])} — {m['total']:,}"
-                      f" · {_sess(m['sessions'])}")
+        for label, w in (("Today", (summary["total"], summary["sessions"])),
+                         ("Yesterday", w_yday), ("7 days", w_7),
+                         ("30 days", w_30)):
+            print(f"{label:<13}{_human(w[0])} | unescape=false")
         print("---")
-        print(f"Last scan: {_stamp(last_scan) if last_scan else 'never'}"
-              f" ({_age_text(last_scan)})")
-        print("Refresh | refresh=true")
+        print("Last 7 days")
+        vmax7 = max([daily7.get(d, 0) for d in days7] + [0])
+        for d in days7:
+            v = daily7.get(d, 0)
+            print(f"--{_day_label(d)}  {_bar(v, vmax7)}  {_human(v)}"
+                  f" | unescape=false font=monospace")
+        print("Last 30 days")
+        vmax30 = max([daily30.get(d, 0) for d in days30] + [0])
+        for d in days30:
+            v = daily30.get(d, 0)
+            print(f"--{_day_label(d)}  {_bar(v, vmax30)}  {_human(v)}"
+                  f" | unescape=false font=monospace")
+        print("Agents today")
+        for agent, nsess, atot in ((r[0], r[1], r[2])
+                                   for r in summary["agents"]):
+            if atot <= 0:
+                continue
+            print(f"--{_clean(agent)} — {_human(atot)} · {_sess(nsess)}")
+            for m in models_by_agent.get(agent, []):
+                if m["total"] <= 0:
+                    continue
+                print(f"----{_clean(m['model'])} — {_human(m['total'])}"
+                      f" · {_sess(m['sessions'])}")
+        print("Agents 7d")
+        for agent, nsess, atot, _dy in ag7:
+            print(f"--{_clean(agent)} — {_human(atot)} · {_sess(nsess)}")
+        print("Agents 30d")
+        for agent, nsess, atot, dy in ag30:
+            print(f"--{_clean(agent)} — {_human(atot)} · {_sess(nsess)}"
+                  f"{_days_note(dy)}")
+        print("---")
+        print(f"Last scan: {_hhmm(last_scan)} ({_age_text(last_scan)})")
         if stale:
             print("STALE: " + "; ".join(_clean(r) for r in stale_reasons)
                   + " | color=red")
-            print(f"Run tokenlens scan | bash='{SCAN_CMD} scan'"
-                  f" terminal=false refresh=true")
+        print("Refresh | refresh=true")
+        print(f"Scan now | bash='{SCAN_CMD} scan' terminal=false refresh=true")
         cache.close()
         return 0
 
-    # plain terminal output
-    top = (f"{summary['total']:,} tokens today"
-           f" · {_sess(summary['sessions'])}")
-    if stale:
-        top += "  [STALE]"
+    # plain terminal output (exact counts)
     print(f"TokenLens status — {day} · cache-only · {elapsed_ms:.1f} ms")
-    print(top)
-    for name in agent_names:
-        a = today_agents.get(name)
-        print(f"  {name:<12} {(a[2] if a else 0):>13,}"
-              f" · {_sess(a[1] if a else 0):>12}")
-        for m in models_by_agent.get(name, []):
-            print(f"    {_trunc(m['model'], 30):<30} {m['total']:>13,}"
-                  f" · {_sess(m['sessions']):>12}")
+    for label, w in (("Today", (summary["total"], summary["sessions"])),
+                     ("Yesterday", w_yday), ("7 days", w_7),
+                     ("30 days", w_30)):
+        print(f"{label:<13}{w[0]:>15,} · {w[1]:>4} sessions")
+    if stale:
+        print("  [STALE] " + "; ".join(_clean(r) for r in stale_reasons))
+    print("Last 7 days:")
+    vmax7 = max([daily7.get(d, 0) for d in days7] + [0])
+    for d in reversed(days7):                       # chronological here
+        v = daily7.get(d, 0)
+        print(f"  {_day_label(d)}  {_bar(v, vmax7)}  {v:>15,}")
+    print("Last 30 days:")
+    vmax30 = max([daily30.get(d, 0) for d in days30] + [0])
+    for d in reversed(days30):
+        v = daily30.get(d, 0)
+        print(f"  {_day_label(d)}  {_bar(v, vmax30)}  {v:>15,}")
+    print("Agents today:")
+    for agent, nsess, atot in ((r[0], r[1], r[2]) for r in summary["agents"]):
+        if atot <= 0:
+            continue
+        print(f"  {agent:<12} {atot:>15,} · {nsess:>4} sessions")
+        for m in models_by_agent.get(agent, []):
+            if m["total"] <= 0:
+                continue
+            print(f"    {_trunc(m['model'], 30):<30} {m['total']:>15,}"
+                  f" · {m['sessions']:>4} sessions")
+    print("Agents 7d:")
+    for agent, nsess, atot, _dy in ag7:
+        print(f"  {agent:<12} {atot:>15,} · {nsess:>4} sessions")
+    print("Agents 30d:")
+    for agent, nsess, atot, dy in ag30:
+        print(f"  {agent:<12} {atot:>15,} · {nsess:>4} sessions"
+              f"{_days_note(dy)}")
+    print("history (cache):")
+    for agent in sorted(hist):
+        r = hist[agent]
+        print(f"  {agent:<12} {r[1]} .. {r[2]}  ({r[3]} days)")
     print(f"  last scan: {_stamp(last_scan) if last_scan else 'never'}"
           f" ({_age_text(last_scan)})")
     if stale:
-        for r in stale_reasons:
-            print(f"  STALE: {_clean(r)}")
         print(f"  fix: {SCAN_CMD} scan")
     cache.close()
     return 0

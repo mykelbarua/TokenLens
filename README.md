@@ -37,10 +37,21 @@ Installed pieces (sources of truth kept in `install/`, deployed copies here):
 - **Scan timer**: `~/.config/systemd/user/tokenlens-scan.{service,timer}` —
   every 3 min, `MemoryMax=128M`, `Nice=10`, absolute paths, user-level only.
 
-Button: compact number only (`299.3M`); amber when stale. Dropdown: today
-total, per-agent lines with per-model `--` submenus, last-scan time,
-`Refresh` (cache-only re-read), and when stale: a red `STALE` item plus a
-click-to-run `tokenlens scan` action.
+Button: compact today total only (`118.7M`); amber when stale. Dropdown:
+summary (Today / Yesterday / 7 days / 30 days), per-day bars for the last 7
+and 30 days (`--Thu 24  ████░░░░░░  118.7M` — monospace, fixed width, scaled
+to the max day, newest first), agent splits (today with per-model `----`
+level-2 submenus, 7d, 30d — zero agents hidden; agents with <30 days of data
+in the window are labelled honestly, e.g. `(10 days of data)`), last-scan
+time, `Refresh` (cache-only re-read) and `Scan now` (click action).
+`unescape=false` stops Argos compressing whitespace so columns align; the
+`--`/`----` nesting is verified against Argos `utilities.js parseLine`.
+Exact counts live in `--json` and the plain terminal view; the dropdown
+uses human-short numbers only.
+
+History: the cache holds each source's full history from the first scan
+(no backfill needed). Sources with less than 30 days of data are labelled
+as such rather than padded.
 
 Note: the Hermes DB is live while you chat, so the button will show amber
 between timer scans — honest (numbers are as of the last scan, ≤3 min old).
@@ -80,9 +91,11 @@ tracking (first sight → creation date, growth → update date).
 
     cd ~/tokenlens && python3 -m unittest discover -s tests -t . -v
 
-38 tests with synthetic fixture DBs (real data never touched by tests),
-including a cache-only enforcement test for `status` and the
-skip-unchanged-files rule for `scan`.
+43 tests with synthetic fixture DBs (real data never touched by tests),
+including a cache-only enforcement test for `status`, the
+skip-unchanged-files rule for `scan`, 7d/30d window sums vs direct SQL,
+bar-scaling edge cases (zero day, max day, all-zero window) and
+zero-agent hiding.
 
 ## Layout
 

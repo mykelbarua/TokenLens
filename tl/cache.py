@@ -162,6 +162,37 @@ class Cache:
         s = self.day_summary(day)
         return s["agents"], s["models"], s["sessions"]
 
+    # --- window/history queries (all SQLite SUM/GROUP BY) -------------------
+    def history(self):
+        """(agent, min_day, max_day, distinct_days, rows) per agent."""
+        return self.con.execute(
+            "SELECT agent, MIN(day), MAX(day), COUNT(DISTINCT day), COUNT(*)"
+            " FROM usage GROUP BY agent ORDER BY agent").fetchall()
+
+    def window_totals(self, start_day, end_day):
+        """(total, sessions) for an inclusive day range."""
+        total = self.con.execute(
+            "SELECT COALESCE(SUM(total), 0) FROM usage"
+            " WHERE day >= ? AND day <= ?", (start_day, end_day)).fetchone()[0]
+        sessions = self.con.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM usage"
+            " WHERE day >= ? AND day <= ?)", (start_day, end_day)).fetchone()[0]
+        return total, sessions
+
+    def daily_totals(self, start_day, end_day):
+        """[(day, total)] — days with no rows are absent (fill in caller)."""
+        return self.con.execute(
+            "SELECT day, SUM(total) FROM usage WHERE day >= ? AND day <= ?"
+            " GROUP BY day", (start_day, end_day)).fetchall()
+
+    def agent_window_totals(self, start_day, end_day):
+        """[(agent, sessions, total, distinct_days)] ordered by total DESC."""
+        return self.con.execute(
+            "SELECT agent, COUNT(DISTINCT session_id), SUM(total),"
+            " COUNT(DISTINCT day)"
+            " FROM usage WHERE day >= ? AND day <= ? GROUP BY agent"
+            " ORDER BY SUM(total) DESC", (start_day, end_day)).fetchall()
+
     def top_sessions(self, limit):
         return self.con.execute(
             "SELECT agent, session_id, model, MIN(day), MAX(day),"

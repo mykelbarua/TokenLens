@@ -376,10 +376,11 @@ def _spark(totals):
 
 
 def burn_and_projection(cur_hour_total, prev_hour_total, elapsed_min,
-                        today_total):
-    """(rate/h, last-60-min, 24h projection) from hour buckets — honest
-    approximation: the running hour is extrapolated at its current pace;
-    zero pace falls back to the previous hour."""
+                        today_total, horizon_h=6.0):
+    """(rate/h, last-60-min, projection) from hour buckets. The projection
+    extrapolates the last-60-min rate but is capped at `horizon_h` hours —
+    no fantasy end-of-day numbers. Zero pace falls back to the previous
+    hour for the rate."""
     em = max(0.0, min(60.0, float(elapsed_min)))
     if em > 0 and cur_hour_total > 0:
         rate = cur_hour_total / em * 60.0
@@ -390,8 +391,13 @@ def burn_and_projection(cur_hour_total, prev_hour_total, elapsed_min,
     last60 = (prev_hour_total * (60.0 - em) / 60.0 + cur_hour_total
               if em > 0 else float(prev_hour_total))
     remaining_h = max(0.0, 24.0 - em / 60.0)
-    proj = today_total + rate * remaining_h
+    proj = today_total + last60 * min(remaining_h, horizon_h)
     return rate, last60, proj
+
+
+def delta_pct(cur, ref):
+    """% change vs a reference total; None when the reference is empty."""
+    return (cur - ref) / ref * 100.0 if ref > 0 else None
 
 
 def streak_gt(pairs, threshold, today_d):
@@ -667,42 +673,21 @@ def cmd_status(args):
         print("---")
         print(_span("TODAY", color=DIM, size="8192") + " | unescape=false")
         big = _span(_human(summary["total"]), size="16384", weight="bold")
-        y_same = sum(v for h, v in hours_yday.items() if int(h[11:]) <= cur_h)
-        if y_same > 0:
-            d = (summary["total"] - y_same) / y_same * 100.0
+        dp = delta_pct(summary["total"],
+                       sum(v for h, v in hours_yday.items()
+                           if int(h[11:]) <= cur_h))
+        if dp is not None:
             big += (" " + _span(
-                f"{'▲' if d >= 0 else '▼'} {abs(d):.0f}% vs yday",
-                color=GREEN if d >= 0 else RED, size="8192"))
+                f"{'▲' if dp >= 0 else '▼'} {abs(dp):.0f}% vs yday",
+                color=GREEN if dp >= 0 else RED, size="8192"))
         print(big + " | unescape=false")
         if hours_today or prev_hour_total or cur_hour_total:
-            print(f"{_span('BURN', color=DIM, size='8192')} "
-                  f"{_span(_human(rate_h) + '/h', weight='bold')} · "
-                  f"this hr {_human(cur_hour_total)} · last hr "
-                  f"{_human(prev_hour_total)} | unescape=false")
-            proj_bits = [f"today ~{_span(_human(proj), weight='bold')}"]
-            if record:
-                if record[1] > summary["total"] and rate_h > 0:
-                    need_min = (record[1] - summary["total"]) / rate_h * 60.0
-                    eta_ts = time.time() + need_min * 60
-                    proj_bits.append(
-                        f"{_span('rec ' + _human(record[1]) + ' '
-                                 + _day_label(record[0]), color=DIM)}")
-                    proj_bits.append(f"beat at {_hhmm(eta_ts)}")
-                else:
-                    proj_bits.append(
-                        _span("record beaten ✓", color=GREEN))
-            print(f"{_span('PROJ', color=DIM, size='8192')} "
-                  + " · ".join(proj_bits) + " | unescape=false")
+            print(f"{_span('Burn', color=DIM)} "
+                  f"{_span(_human(rate_h) + '/h', weight='bold')}"
+                  " | unescape=false")
         if chart_b64:
-            print(f"{_span('LAST 30 DAYS', color=DIM, size='8192')}"
-                  f" | image='{chart_b64}' imageWidth=320 unescape=false")
-        chrono7 = [daily7.get(d, 0) for d in reversed(days7)]
-        print(f"{_span('7D', color=DIM, size='8192')} "
-              + _span(_spark(chrono7), color=ACCENT, font="monospace")
-              + " | unescape=false")
-        if stacked_b64:
-            print(f"{_span('IN·CACHE·OUT', color=DIM, size='8192')}"
-                  f" | image='{stacked_b64}' imageWidth=320 unescape=false")
+            # image on its own line, empty text, full-width (PNG is 2x)
+            print(f" | image='{chart_b64}' imageWidth=340 imageHeight=90")
         # agent rows on the MAIN dropdown: logo + name + active dot + share
         # bar + total (logo first — real files from this PC only).
         tmax = max([a[2] for a in summary["agents"]] + [0]) or 1
@@ -729,41 +714,28 @@ def cmd_status(args):
             grand = sum(c[6] for c in rows)
             if grand <= 0:
                 return
-            print(f"Breakdown {label}")
+            print(f"--Breakdown {label}")
             for agent, i, o, cr, cw, r, t in rows:
                 if t <= 0:
                     continue
                 prefix, attr = _agent_prefix(agent)
                 hit = cr / (i + cr) * 100 if (i + cr) > 0 else 0.0
-                print(f"{prefix} — {_human(t)} · hit {hit:.0f}%{attr}")
-                for label, val, col in (("fresh in", i, "#7aa2f7"),
-                                        ("cache rd", cr, "#509e8f"),
-                                        ("cache wr", cw, "#9d7cd8"),
-                                        ("output", o, "#9ece6a"),
-                                        ("reasoning", r, "#565f89")):
+                print(f"----{prefix[2:]} — {_human(t)} · hit {hit:.0f}%{attr}")
+                for label2, val, col in (("fresh in", i, "#7aa2f7"),
+                                         ("cache rd", cr, "#509e8f"),
+                                         ("cache wr", cw, "#9d7cd8"),
+                                         ("output", o, "#9ece6a"),
+                                         ("reasoning", r, "#565f89")):
                     pct = val / t * 100 if t else 0.0
-                    print(f"----{_esc(label):<9} "
+                    print(f"------{_esc(label2):<9} "
                           f"{_span(_bar(pct, 100), color=col)} "
                           f"{_human(val).rjust(7)} {pct:4.0f}%"
                           " | unescape=false font=monospace")
                 note = FORMULA_NOTES.get(agent)
                 if note:
-                    print(f"----{_esc(note)}")
-            print(f"----total {_human(grand)} — reasoning never double-"
+                    print(f"------{_esc(note)}")
+            print(f"------total {_human(grand)} — reasoning never double-"
                   "counted | unescape=false")
-        if any(a[2] > 0 for a in summary["agents"]):
-            print("Models today")
-            for agent, nsess, atot in ((r[0], r[1], r[2])
-                                       for r in summary["agents"]):
-                if atot <= 0:
-                    continue
-                prefix, attr = _agent_prefix(agent)
-                print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
-                for m in models_by_agent.get(agent, []):
-                    if m["total"] <= 0:
-                        continue
-                    print(f"----{_esc(m['model'])} — {_human(m['total'])}"
-                          f" · {_sess(m['sessions'])}")
         print("Last 7 days")
         vmax7 = max([daily7.get(d, 0) for d in days7] + [0])
         for d in days7:
@@ -786,10 +758,32 @@ def cmd_status(args):
             # to precede it or it would be swallowed.
             print(f"{prefix} — {_human(atot)} · {_sess(nsess)}"
                   f"{_days_note(dy)}{attr}")
-        breakdown_section(counters_today, "today")
-        breakdown_section(counters7, "7d")
-        breakdown_section(counters30, "30d")
-        print("Records")
+        has_breakdown = (stacked_b64 or
+                         any(c[6] > 0 for c in
+                             counters_today + counters7 + counters30))
+        if has_breakdown:
+            print("Breakdown")
+            if stacked_b64:
+                # stacked in/out bar as an image-only child of the submenu
+                print(f"-- | image='{stacked_b64}' imageWidth=340"
+                      " imageHeight=24")
+            breakdown_section(counters_today, "today")
+            breakdown_section(counters7, "7d")
+            breakdown_section(counters30, "30d")
+        has_records = (record or best_hr or streak or w_pct is not None
+                       or top_model_today or biggest
+                       or summary["total"] > 0)
+        if has_records:
+            print("Records")
+        if hours_today or prev_hour_total or cur_hour_total:
+            print(f"--Projection: last 60 min {_human(last60)}"
+                  f" · next 6h ~{_human(proj)}")
+            if record and record[1] > summary["total"] and last60 > 0:
+                need_min = (record[1] - summary["total"]) / last60 * 60.0
+                print(f"----beat record {_human(record[1])} at "
+                      f"{_hhmm(time.time() + need_min * 60)}")
+            elif record:
+                print(f"----{_span('record beaten ✓', color=GREEN)}")
         if record:
             print(f"--Best day: {_human(record[1])} "
                   f"({_day_label(record[0])} {record[0][:7]})")
@@ -828,23 +822,22 @@ def cmd_status(args):
             print(f"--Providers (guess): {bits}")
         vmaxh = max(list(hours_today.values()) + [0])
         if vmaxh > 0:
-            print("Today by hour")
+            print("--Today by hour")
             for h in range(24):
                 v = hours_today.get(f"{day}T{h:02d}", 0)
-                print(f"--{h:02d}:00  {_bar(v, vmaxh)}  {_human(v)}"
+                print(f"----{h:02d}:00  {_bar(v, vmaxh)}  {_human(v)}"
                       f" | unescape=false font=monospace")
         if copy_cmd:
             pipe = (f"| {copy_cmd}" if copy_cmd.endswith("wl-copy")
                     else "| xclip -selection clipboard")
-            print(f"Copy summary | bash='{SCAN_CMD} status {pipe}'"
+            print(f"--Copy summary | bash='{SCAN_CMD} status {pipe}'"
                   " terminal=false")
         print("---")
-        print(f"Last scan: {_hhmm(last_scan)} ({_age_text(last_scan)})")
-        if stale:
-            print("STALE: " + "; ".join(_esc(r) for r in stale_reasons)
-                  + " | color=red")
-        print("Refresh | refresh=true")
-        print(f"Scan now | bash='{SCAN_CMD} scan' terminal=false refresh=true")
+        stale_mark = (" · " + _span("STALE", color=RED)) if stale else ""
+        print(f"{_span('Last scan', color=DIM)} {_hhmm(last_scan)} "
+              f"({_age_text(last_scan)}){stale_mark} | unescape=false")
+        print(f"Refresh · Scan now | bash='{SCAN_CMD} scan'"
+              " terminal=false refresh=true")
         cache.close()
         return 0
 

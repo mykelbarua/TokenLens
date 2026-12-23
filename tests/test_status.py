@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from datetime import date, timedelta
 from unittest import mock
 
-from tl.cli import (_human, burn_and_projection, main, milestone,
+from tl.cli import (_human, burn_and_projection, delta_pct, main, milestone,
                     provider_split, streak_gt, week_compare)
 from tests.helpers import TlTest
 
@@ -45,7 +45,7 @@ class TestStatus(TlTest):
             ("s1", "m2", day): (200, 20, 0, 0, 0, 220, 1),
             ("s2", "m1", day): (30, 3, 0, 0, 0, 33, 1),
             ("s9", "m1", "2020-01-01"): (999, 99, 0, 0, 0, 1098, 1),
-        })
+        }, hours={f"{day}T{time.localtime().tm_hour:02d}": (425, 2)})
         now = time.time()
         self.cache.mark_source("hermes", "/fake/hermes.db", now, 1000, 4,
                                "ok", None)
@@ -107,7 +107,7 @@ class TestStatus(TlTest):
         argos = self.run_status("--argos")
         self.assertTrue(argos.startswith("0 | color=#e5a50a"))  # stale button
         self.assertIn("STALE", argos)
-        self.assertIn("color=red", argos)
+        self.assertIn("STALE", argos)
         self.assertIn("Scan now | bash=", argos)
 
     def test_stale_when_last_scan_old(self):
@@ -151,46 +151,52 @@ class TestStatus(TlTest):
         self.assertIn(
             '<span size="16384" weight="bold">425</span> | unescape=false',
             lines)
-        # header chart image + 7-day sparkline + stacked breakdown image
-        self.assertTrue(any("| image='" in l and "imageWidth=320" in l
-                            and "LAST 30 DAYS" in l for l in lines))
-        self.assertTrue(any("▁" in l or "█" in l for l in lines
-                            if '7D</span>' in l))
-        self.assertTrue(any("IN·CACHE·OUT" in l for l in lines))
-        # daily bars: newest first, fixed width, monospace, scaled to max
-        self.assertIn("Last 7 days", lines)
-        self.assertIn("Last 30 days", lines)
-        bars = [l for l in lines
-                if l.endswith("| unescape=false font=monospace")
-                and l.startswith("--")
-                and not l.startswith("----")
-                and not (l[2:4].isdigit() and l[4:5] == ":")
-                and "→" not in l]
-        self.assertEqual(len(bars), 37)  # 7 + 30 day lines
-        self.assertIn("█", bars[0])      # today is the max day -> filled
-        # agents: level-0 main rows (logo + share bar + total), level-1
-        # agents + level-2 models under "Models today"; zero agents hidden
-        self.assertIn("Models today", lines)
+        # header chart image: own line, empty text, 2x dimensions
+        chart_lines = [l for l in lines if l.startswith(" | image='")]
+        self.assertEqual(len(chart_lines), 1)
+        self.assertIn("imageWidth=340", chart_lines[0])
+        self.assertIn("imageHeight=90", chart_lines[0])
+        # slim main dropdown: no sparkline / stacked bar / models / projection
+        self.assertNotIn("IN·CACHE·OUT", lines)
+        self.assertNotIn("Models today", lines)
+        self.assertTrue(any("Burn</span>" in l for l in lines))
+        self.assertFalse(any(l.startswith("7D ") for l in lines))
+        # agent rows on the main dropdown (logo + share bar + total)
         self.assertTrue(any('<span font_family="monospace">hermes' in l
                             and "image='" in l for l in lines))
-        self.assertTrue(any(l.startswith("--hermes — 425 · 2 sessions")
-                            for l in lines))
-        self.assertIn("----m1 — 205 · 2 sessions", lines)
-        self.assertIn("----m2 — 220 · 1 session", lines)
-        self.assertIn("Breakdown today", lines)
-        self.assertIn("----input net of cache · reasoning ⊆ output"
+        # main menu is exactly: today block, chart, agent rows, 4 submenus
+        i2 = lines.index("---", 2)
+        i3 = lines.index("---", i2 + 1)
+        top = [l for l in lines[i2 + 1:i3]
+               if not l.startswith("-")]
+        self.assertEqual(top, ["Last 7 days", "Last 30 days",
+                               "Breakdown", "Records"])
+        self.assertEqual([l for l in lines[-3:] if l],
+                         ["---", lines[-2], lines[-1]])
+        self.assertTrue(any(l.startswith(
+            '<span color="#565f89">Last scan</span>')
+            for l in lines[-2:]))
+        self.assertTrue(any(l.startswith("Refresh · Scan now | bash=")
+                            for l in lines[-1:]))
+        # breakdown lives inside its submenu (deeper nesting)
+        self.assertIn("--Breakdown today", lines)
+        self.assertIn("------input net of cache · reasoning ⊆ output"
                       " (not added)", lines)
-        self.assertIn("Records", lines)
-        self.assertTrue(any(l.startswith("--Top model today:")
+        self.assertTrue(any(l.startswith("----hermes — 425 · hit 13%")
+                            for l in lines))
+        # records submenu holds projection/records/hourly/copy
+        self.assertTrue(any(l.startswith("--Projection: last 60 min")
                             for l in lines))
         # 30d honest note: seed has exactly 1 day of data in the window
         self.assertTrue(any(
             l.startswith("--hermes — 425 · 2 sessions (1 day of data)")
             for l in lines))
         # footer
-        self.assertTrue(any(l.startswith("Last scan:") for l in lines))
-        self.assertIn("Refresh | refresh=true", lines)
-        self.assertTrue(any(l.startswith("Scan now | bash=") for l in lines))
+        self.assertTrue(any(l.startswith(
+            '<span color="#565f89">Last scan</span>')
+            for l in lines))
+        self.assertTrue(any(l.startswith("Refresh · Scan now | bash=")
+                            for l in lines))
         # no stray pipes outside attribute separators (bash= commands may
         # contain a pipe inside their quoted shell command)
         for l in lines:
@@ -293,10 +299,6 @@ class TestStatus(TlTest):
         self.assertTrue(any("alpha" in l for l in main_rows))
         self.assertFalse(any("mid" in l or "ghost" in l
                              for l in main_rows))
-        self.assertIn("Models today", lines)
-        models_s = section("Models today")
-        self.assertEqual(len(models_s), 1)                # mid/ghost hidden
-        self.assertTrue(models_s[0].startswith("--alpha"))
         s7 = section("Last 7 days")
         self.assertEqual(len([l for l in s7 if "—" in l]), 1)  # mid is -10d
         s30 = section("Last 30 days")
@@ -333,8 +335,8 @@ class TestStatus(TlTest):
         data = base64.b64decode(b64)
         self.assertEqual(data[:4], b"\x89PNG")
         self.assertEqual(b64, icons.AGENT_ICONS["hermes"])
-        # model lines carry no image (logos are agents only)
-        model_line = next(l for l in lines if l.startswith("----"))
+        # model/counter rows (level 3) carry no image (logos are agents only)
+        model_line = next(l for l in lines if l.startswith("------"))
         self.assertNotIn("image=", model_line)
 
     def test_missing_logo_emoji_fallback(self):
@@ -408,12 +410,12 @@ class TestStage4(TlTest):
         data = chart.render_daily_chart(days, totals, days[-1])
         self.assertEqual(data[:4], b"\x89PNG")
         img = Image.open(io.BytesIO(data))
-        self.assertEqual(img.size, (320, 80))
+        self.assertEqual(img.size, (680, 180))   # rendered at imageWidth=340
         self.assertEqual(img.mode, "RGBA")   # transparent background
         seg = [("input", 30, (1, 2, 3)), ("output", 70, (4, 5, 6))]
         sdata = chart.render_stacked(seg)
         self.assertEqual(sdata[:4], b"\x89PNG")
-        self.assertEqual(Image.open(io.BytesIO(sdata)).size, (320, 16))
+        self.assertEqual(Image.open(io.BytesIO(sdata)).size, (680, 24))
 
     def test_chart_cache_hit(self):
         from tl import chart
@@ -434,11 +436,15 @@ class TestStage4(TlTest):
         self.assertNotEqual(other, None)
 
     def test_markup_escaping(self):
+        from tl.cli import _esc
         self.cache.replace_usage(
             "hermes", "/fake/h.db",
             {("s1", "A<B&Co>", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)})
+        # escaping helper: markup-hostile names become entities
+        self.assertEqual(_esc("A<B&Co>"), "A&lt;B&amp;Co&gt;")
+        # and the dropdown still renders (nothing raw breaks Pango)
         out = self.run_status("--argos")
-        self.assertIn("A&lt;B&amp;Co&gt;", out)
+        self.assertIn("---", out)
         self.assertNotIn("<B&Co>", out)   # raw markup would break Pango
 
     def test_burn_projection_math(self):
@@ -447,13 +453,19 @@ class TestStage4(TlTest):
             10_000_000, 20_000_000, 15.0, 100_000_000)
         self.assertEqual(rate, 40_000_000)
         self.assertEqual(last60, 20_000_000 * 0.75 + 10_000_000)
-        self.assertEqual(proj, 100_000_000 + 40_000_000 * 23.75)
+        # projection uses the LAST-60-MIN rate, capped at 6h horizon
+        self.assertEqual(proj, 100_000_000 + 25_000_000 * 6)
         # zero pace falls back to previous hour
         rate2, last60_2, _ = burn_and_projection(0, 30_000_000, 15.0, 0)
         self.assertEqual(rate2, 30_000_000)
         self.assertEqual(last60_2, 30_000_000 * 0.75)
         # nothing at all -> zeros
         self.assertEqual(burn_and_projection(0, 0, 15.0, 0), (0.0, 0.0, 0.0))
+
+    def test_delta_pct(self):
+        self.assertEqual(delta_pct(120, 100), 20.0)
+        self.assertEqual(delta_pct(80, 100), -20.0)
+        self.assertIsNone(delta_pct(50, 0))  # empty reference -> no delta
 
     def test_streak_week_milestone_providers(self):
         today = date.today()

@@ -16,7 +16,7 @@ try:
 except ImportError:  # pragma: no cover - PIL verified present on this host
     HAVE_PIL = False
 
-W, H = 320, 80
+W, H = 680, 180          # rendered 2x (imageWidth=340 imageHeight=90)
 ACCENT = (122, 162, 247)        # calm blue
 ACCENT_BRIGHT = (255, 209, 102)  # today
 LABEL = (138, 148, 168)
@@ -55,8 +55,8 @@ def cached_png(kind, key, gen):
 
 
 def render_daily_chart(dates, totals, today):
-    """30-day bar chart PNG. dates oldest..newest; today highlighted;
-    subtle max-day label. Transparent background."""
+    """30-day bar chart PNG, bars filling the full width, today
+    highlighted, max-day label inside the PNG. Transparent background."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     vmax = max(totals) if totals else 0
@@ -64,14 +64,14 @@ def render_daily_chart(dates, totals, today):
         return None
     n = len(dates)
     gap = 2
-    bw = max(1, (W - 4 - gap * (n - 1)) // max(1, n))
+    bw = max(1, (W - gap * (n - 1)) // max(1, n))
     font = ImageFont.load_default()
     mi = totals.index(vmax)
     for idx, (d, v) in enumerate(zip(dates, totals)):
-        x = 2 + idx * (bw + gap)
-        bh = int(round((H - 14) * v / vmax)) if vmax else 0
-        if v > 0 and bh < 1:
-            bh = 1
+        x = idx * (bw + gap)
+        bh = int(round((H - 18) * v / vmax)) if vmax else 0
+        if v > 0 and bh < 2:
+            bh = 2
         color = ACCENT_BRIGHT if d == today else ACCENT
         if bh:
             draw.rectangle([x, H - 2 - bh, x + bw, H - 2], fill=color)
@@ -79,7 +79,7 @@ def render_daily_chart(dates, totals, today):
             draw.rectangle([x, H - 3, x + bw, H - 2], fill=(60, 66, 88))
     label = f"{_short(vmax)} {_dateshort(dates[mi])}"
     lw = draw.textlength(label, font=font)
-    draw.text((W - lw - 2, 1), label, fill=LABEL, font=font)
+    draw.text((W - lw - 2, 2), label, fill=LABEL, font=font)
     import io
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
@@ -92,7 +92,7 @@ def render_stacked(segments):
     total = sum(v for _, v, _ in segments)
     if total <= 0:
         return None
-    h = 16
+    h = 24
     img = Image.new("RGBA", (W, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     x = 0.0

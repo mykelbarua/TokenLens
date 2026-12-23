@@ -1,0 +1,19 @@
+# secrets / env
+.env
+.env.*
+
+# databases (never commit agent DBs or our cache DB)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# caches and runtime state
+.cache/
+__pycache__/
+*.pyc
+*.status
+status.json
+*.log

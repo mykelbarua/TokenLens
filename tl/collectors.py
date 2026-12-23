@@ -62,6 +62,15 @@ def day_of(epoch, ms=False):
     return time.strftime("%Y-%m-%d", time.localtime(ts))
 
 
+def hour_of(epoch, ms=False):
+    """Local hour bucket 'YYYY-MM-DDTHH' for an epoch (seconds or millis).
+    Same clock as day_of — buckets never straddle timezones."""
+    if epoch is None:
+        return time.strftime("%Y-%m-%dT%H", time.localtime())
+    ts = float(epoch) / 1000.0 if ms else float(epoch)
+    return time.strftime("%Y-%m-%dT%H", time.localtime(ts))
+
+
 def _ints(values):
     return [0 if v is None else int(v) for v in values]
 
@@ -159,6 +168,8 @@ def scan_hermes(cache, path, progress=None):
             " COALESCE(last_seen, first_seen)"
             f" FROM {HERMES_TABLE}")
         agg = {}
+        hours = {}
+        last_ts = None
         last_report = 0
         while True:
             rows = cur.fetchmany(BATCH)
@@ -173,6 +184,7 @@ def scan_hermes(cache, path, progress=None):
                     stats.bump("negative_counters")
                     i, o, cr, cw, r = (max(0, i), max(0, o), max(0, cr),
                                        max(0, cw), max(0, r))
+                row_total = i + o + cr + cw  # reasoning NOT added (subset)
                 key = (sid if sid is not None else UNKNOWN,
                        model if model else UNKNOWN, day_of(seen))
                 a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
@@ -182,6 +194,14 @@ def scan_hermes(cache, path, progress=None):
                 a[3] += cw
                 a[4] += r
                 a[5] += 1
+                if seen is not None:
+                    h = hour_of(seen)
+                    ht = hours.setdefault(h, [0, 0])
+                    ht[0] += row_total
+                    ht[1] += 1
+                    ts = float(seen)
+                    if last_ts is None or ts > last_ts:
+                        last_ts = ts
             if progress and stats.rows // PROGRESS_EVERY > last_report:
                 last_report = stats.rows // PROGRESS_EVERY
                 progress(f"  hermes … {stats.rows} ledger rows")
@@ -189,7 +209,7 @@ def scan_hermes(cache, path, progress=None):
         for key, (i, o, cr, cw, r, ev) in agg.items():
             total = i + o + cr + cw  # reasoning NOT added: subset of output
             out[key] = (i, o, cr, cw, r, total, ev)
-        cache.replace_usage("hermes", path, out)
+        cache.replace_usage("hermes", path, out, hours=hours, last_ts=last_ts)
         return stats
     finally:
         con.close()
@@ -211,6 +231,8 @@ def scan_zcode(cache, path, progress=None):
             " cache_read_input_tokens, started_at"
             f" FROM {ZCODE_TABLE}")
         agg = {}
+        hours = {}
+        last_ts = None
         last_report = 0
         while True:
             rows = cur.fetchmany(BATCH)
@@ -229,6 +251,7 @@ def scan_zcode(cache, path, progress=None):
                 if net < 0:
                     stats.bump("net_input_negative")
                     net = 0
+                row_total = i + cr + cw + o  # same formula as day rollup
                 key = (sid if sid is not None else UNKNOWN,
                        model if model else UNKNOWN, day_of(started, ms=True))
                 a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
@@ -238,6 +261,14 @@ def scan_zcode(cache, path, progress=None):
                 a[3] += cw
                 a[4] += r
                 a[5] += 1
+                if started is not None:
+                    h = hour_of(started, ms=True)
+                    ht = hours.setdefault(h, [0, 0])
+                    ht[0] += row_total
+                    ht[1] += 1
+                    ts = float(started) / 1000.0
+                    if last_ts is None or ts > last_ts:
+                        last_ts = ts
             if progress and stats.rows // PROGRESS_EVERY > last_report:
                 last_report = stats.rows // PROGRESS_EVERY
                 progress(f"  zcode … {stats.rows} requests")
@@ -245,7 +276,7 @@ def scan_zcode(cache, path, progress=None):
         for key, (i, o, cr, cw, r, ev) in agg.items():
             total = i + cr + cw + o  # = gross input + output
             out[key] = (i, o, cr, cw, r, total, ev)
-        cache.replace_usage("zcode", path, out)
+        cache.replace_usage("zcode", path, out, hours=hours, last_ts=last_ts)
         return stats
     finally:
         con.close()
@@ -302,8 +333,13 @@ def scan_opencode(cache, path, progress=None):
                     else:
                         n_same += 1
                 if any(deltas):
-                    cache.add_usage_delta("opencode", path, (sid, model, day),
-                                          deltas)
+                    day_hour = hour_of(updated if prev is not None
+                                       else created, ms=True)
+                    cache.add_usage_delta(
+                        "opencode", path, (sid, model, day), deltas,
+                        hour=day_hour,
+                        ts=(float(updated) / 1000.0 if updated is not None
+                            else now))
                 cache.set_seen("opencode", path, sid, model, counters, now)
             if progress and stats.rows // PROGRESS_EVERY > last_report:
                 last_report = stats.rows // PROGRESS_EVERY

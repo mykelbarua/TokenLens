@@ -9,7 +9,8 @@ from contextlib import redirect_stdout
 from datetime import date, timedelta
 from unittest import mock
 
-from tl.cli import _human, main
+from tl.cli import (_human, burn_and_projection, main, milestone,
+                    provider_split, streak_gt, week_compare)
 from tests.helpers import TlTest
 
 
@@ -128,7 +129,11 @@ class TestStatus(TlTest):
         argos = self.run_status("--argos")
         # empty cache is "never scanned" -> stale -> amber-marked button
         self.assertEqual(argos.splitlines()[0], "0 | color=#e5a50a")
-        self.assertIn("Today        0 | unescape=false", argos)
+        # empty sections are hidden: no Models/Breakdown/hour/Records rows
+        self.assertNotIn("Models today", argos)
+        self.assertNotIn("Breakdown", argos)
+        self.assertNotIn("Today by hour", argos)
+        self.assertNotIn("Best day:", argos)
         plain = self.run_status()
         self.assertIn("cache-only", plain)
         self.assertIn("Today", plain)
@@ -140,26 +145,44 @@ class TestStatus(TlTest):
         self.assertEqual(lines[0], "425")
         self.assertNotIn("|", lines[0])  # fresh -> no attributes
         self.assertEqual(lines[1], "---")
-        # summary block: labels padded to 13; unescape=false keeps alignment
-        self.assertIn("Today        425 | unescape=false", lines)
-        self.assertIn("Yesterday    0 | unescape=false", lines)
-        self.assertIn("7 days       425 | unescape=false", lines)
-        self.assertIn("30 days      425 | unescape=false", lines)
+        # Pango typography: dim small-caps label + big bold today total
+        self.assertTrue(any(l.startswith(
+            '<span color="#565f89" size="8192">TODAY</span>') for l in lines))
+        self.assertIn(
+            '<span size="16384" weight="bold">425</span> | unescape=false',
+            lines)
+        # header chart image + 7-day sparkline + stacked breakdown image
+        self.assertTrue(any("| image='" in l and "imageWidth=320" in l
+                            and "LAST 30 DAYS" in l for l in lines))
+        self.assertTrue(any("▁" in l or "█" in l for l in lines
+                            if '7D</span>' in l))
+        self.assertTrue(any("IN·CACHE·OUT" in l for l in lines))
         # daily bars: newest first, fixed width, monospace, scaled to max
         self.assertIn("Last 7 days", lines)
         self.assertIn("Last 30 days", lines)
         bars = [l for l in lines
-                if l.endswith("| unescape=false font=monospace")]
+                if l.endswith("| unescape=false font=monospace")
+                and l.startswith("--")
+                and not l.startswith("----")
+                and not (l[2:4].isdigit() and l[4:5] == ":")
+                and "→" not in l]
         self.assertEqual(len(bars), 37)  # 7 + 30 day lines
         self.assertIn("█", bars[0])      # today is the max day -> filled
-        # agents: level-1 agents, level-2 models; zero agents hidden
-        self.assertIn("Agents today", lines)
+        # agents: level-0 main rows (logo + share bar + total), level-1
+        # agents + level-2 models under "Models today"; zero agents hidden
+        self.assertIn("Models today", lines)
+        self.assertTrue(any('<span font_family="monospace">hermes' in l
+                            and "image='" in l for l in lines))
         self.assertTrue(any(l.startswith("--hermes — 425 · 2 sessions")
                             for l in lines))
         self.assertIn("----m1 — 205 · 2 sessions", lines)
         self.assertIn("----m2 — 220 · 1 session", lines)
-        self.assertIn("Agents 7d", lines)
-        self.assertIn("Agents 30d", lines)
+        self.assertIn("Breakdown today", lines)
+        self.assertIn("----input net of cache · reasoning ⊆ output"
+                      " (not added)", lines)
+        self.assertIn("Records", lines)
+        self.assertTrue(any(l.startswith("--Top model today:")
+                            for l in lines))
         # 30d honest note: seed has exactly 1 day of data in the window
         self.assertTrue(any(
             l.startswith("--hermes — 425 · 2 sessions (1 day of data)")
@@ -168,9 +191,11 @@ class TestStatus(TlTest):
         self.assertTrue(any(l.startswith("Last scan:") for l in lines))
         self.assertIn("Refresh | refresh=true", lines)
         self.assertTrue(any(l.startswith("Scan now | bash=") for l in lines))
-        # no stray pipes outside attribute separators
+        # no stray pipes outside attribute separators (bash= commands may
+        # contain a pipe inside their quoted shell command)
         for l in lines:
-            self.assertLessEqual(l.count("|"), 1)
+            if "bash=" not in l:
+                self.assertLessEqual(l.count("|"), 1)
 
     def test_human(self):
         self.assertEqual(_human(270_713_318), "270.7M")
@@ -261,12 +286,21 @@ class TestStatus(TlTest):
                     out.append(l)
             return out
 
-        today_s = section("Agents today")
-        self.assertEqual(len(today_s), 1)                 # mid/ghost hidden
-        self.assertTrue(today_s[0].startswith("--alpha"))
-        self.assertEqual(len(section("Agents 7d")), 1)    # mid is -10d
-        s30 = section("Agents 30d")
-        self.assertEqual(len(s30), 2)                     # alpha + mid
+        # main dropdown rows (level-0): today's agents only (emoji fallback
+        # may precede the monospace span — alpha has no compiled icon)
+        main_rows = [l for l in lines
+                     if '"monospace">alpha' in l and not l.startswith("--")]
+        self.assertTrue(any("alpha" in l for l in main_rows))
+        self.assertFalse(any("mid" in l or "ghost" in l
+                             for l in main_rows))
+        self.assertIn("Models today", lines)
+        models_s = section("Models today")
+        self.assertEqual(len(models_s), 1)                # mid/ghost hidden
+        self.assertTrue(models_s[0].startswith("--alpha"))
+        s7 = section("Last 7 days")
+        self.assertEqual(len([l for l in s7 if "—" in l]), 1)  # mid is -10d
+        s30 = section("Last 30 days")
+        self.assertEqual(len([l for l in s30 if "—" in l]), 2)  # alpha + mid
         self.assertFalse(any("ghost" in l for l in lines))  # -40d: nowhere
 
     def test_days_note(self):
@@ -317,7 +351,9 @@ class TestStatus(TlTest):
 
     def test_status_opens_no_files(self):
         """status reads the cache DB (C-level sqlite3, bypassing
-        builtins.open) and NOTHING else — icons are compiled-in constants."""
+        builtins.open) and NOTHING else — icons are compiled-in constants.
+        Only our own chart PNG cache (.cache/*.png) is opened, never agent
+        or source files."""
         import builtins
         self.seed()
         real_open = builtins.open
@@ -329,7 +365,141 @@ class TestStatus(TlTest):
 
         with mock.patch("builtins.open", side_effect=spy):
             self.run_status("--json")
-        self.assertEqual(opened, [], f"status opened: {opened}")
+        cache_root = os.path.realpath(
+            os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), ".cache"))
+        outside = [f for f in opened
+                   if not os.path.realpath(f).startswith(cache_root)]
+        self.assertEqual(outside, [], f"status opened: {outside}")
+
+class TestStage4(TlTest):
+    """Stage 4: chart image, Pango escaping, feature-pack math."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.path("home")
+        os.makedirs(self.home, exist_ok=True)
+        self._saved = {}
+        for k, v in (("TOKENLENS_CACHE", self.cache.path),
+                     ("TOKENLENS_HOME", self.home)):
+            self._saved[k] = os.environ.get(k)
+            os.environ[k] = v
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def run_status(self, *extra):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["status", *extra])
+        self.assertEqual(rc, 0)
+        return buf.getvalue()
+
+    def test_chart_png_valid_and_dimensions(self):
+        from PIL import Image
+        from tl import chart
+        days = [f"2026-12-{d:02d}" for d in range(1, 31)]
+        totals = [i * 1_000_000 for i in range(30)]
+        data = chart.render_daily_chart(days, totals, days[-1])
+        self.assertEqual(data[:4], b"\x89PNG")
+        img = Image.open(io.BytesIO(data))
+        self.assertEqual(img.size, (320, 80))
+        self.assertEqual(img.mode, "RGBA")   # transparent background
+        seg = [("input", 30, (1, 2, 3)), ("output", 70, (4, 5, 6))]
+        sdata = chart.render_stacked(seg)
+        self.assertEqual(sdata[:4], b"\x89PNG")
+        self.assertEqual(Image.open(io.BytesIO(sdata)).size, (320, 16))
+
+    def test_chart_cache_hit(self):
+        from tl import chart
+        cache_dir = self.path("charts")
+        calls = []
+        def gen():
+            calls.append(1)
+            return b"\x89PNGdata"
+        with mock.patch.object(chart, "CACHE_DIR", cache_dir):
+            b1, cached1 = chart.cached_png("t", "key", gen)
+            self.assertEqual(calls, [1])      # generated once
+            b2, cached2 = chart.cached_png("t", "key", gen)
+            self.assertEqual(calls, [1])      # cache hit, no regeneration
+            other, _ = chart.cached_png("t", "other-key", gen)
+        self.assertFalse(cached1)
+        self.assertTrue(cached2)
+        self.assertEqual(b1, b2)
+        self.assertNotEqual(other, None)
+
+    def test_markup_escaping(self):
+        self.cache.replace_usage(
+            "hermes", "/fake/h.db",
+            {("s1", "A<B&Co>", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)})
+        out = self.run_status("--argos")
+        self.assertIn("A&lt;B&amp;Co&gt;", out)
+        self.assertNotIn("<B&Co>", out)   # raw markup would break Pango
+
+    def test_burn_projection_math(self):
+        # running hour extrapolated at its pace: 10M in 15 min -> 40M/h
+        rate, last60, proj = burn_and_projection(
+            10_000_000, 20_000_000, 15.0, 100_000_000)
+        self.assertEqual(rate, 40_000_000)
+        self.assertEqual(last60, 20_000_000 * 0.75 + 10_000_000)
+        self.assertEqual(proj, 100_000_000 + 40_000_000 * 23.75)
+        # zero pace falls back to previous hour
+        rate2, last60_2, _ = burn_and_projection(0, 30_000_000, 15.0, 0)
+        self.assertEqual(rate2, 30_000_000)
+        self.assertEqual(last60_2, 30_000_000 * 0.75)
+        # nothing at all -> zeros
+        self.assertEqual(burn_and_projection(0, 0, 15.0, 0), (0.0, 0.0, 0.0))
+
+    def test_streak_week_milestone_providers(self):
+        today = date.today()
+        def d(off):
+            return (today - timedelta(days=off)).strftime("%Y-%m-%d")
+        pairs = [(d(0), 150_000_000), (d(1), 120_000_000),
+                 (d(2), 99_000_000), (d(3), 130_000_000)]
+        # streak breaks at the 99M day (offset 2)
+        self.assertEqual(streak_gt(pairs, 100_000_000, today), 2)
+        # today below threshold and yesterday too -> zero streak
+        self.assertEqual(streak_gt([(d(0), 50_000_000), (d(1), 60_000_000)],
+                                   100_000_000, today), 0)
+        t, l, pct = week_compare([(d(0), 200), (d(9), 100)], today)
+        self.assertEqual((t, l, round(pct, 1)), (200, 100, 100.0))
+        self.assertEqual(milestone(130_000_000, 50_000_000),
+                         (150_000_000, 130_000_000 / 150_000_000 * 100))
+        rows = [("tokenlab/m1", 1, 60), ("tokenlab/m2", 1, 20),
+                ("plain", 1, 20)]
+        self.assertEqual(provider_split(rows),
+                         [("tokenlab", 80), ("(direct)", 20)])
+
+    def test_chart_fail_fallback(self):
+        """Chart generation failure -> dropdown still renders text-only."""
+        self.cache.replace_usage(
+            "hermes", "/fake/h.db",
+            {("s1", "m1", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)})
+        with mock.patch("tl.cli.chart.cached_png",
+                        side_effect=RuntimeError("boom")):
+            out = self.run_status("--argos")
+        self.assertIn("---", out)
+        self.assertNotIn("LAST 30 DAYS", out)
+        self.assertNotIn("IN·CACHE·OUT", out)
+
+    def test_hourly_and_burn_json(self):
+        self.cache.replace_usage(
+            "hermes", "/fake/h.db",
+            {("s1", "m1", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)},
+            hours={f"2026-12-24T{time.localtime().tm_hour:02d}": (500, 5),
+                   "2026-12-24T14": (300, 3)},
+            last_ts=time.time())
+        payload = json.loads(self.run_status("--json"))
+        self.assertEqual(payload["burn"]["cur_hour"], 500)
+        total = sum(h["total"] for h in payload["hourly_today"])
+        self.assertEqual(total, 800)
+        self.assertTrue(payload["activity"]["hermes"]["active_10m"])
+        self.assertGreater(payload["projection_today"], 0)
 
 
 if __name__ == "__main__":

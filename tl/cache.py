@@ -50,6 +50,14 @@ class Cache:
                 cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
                 reasoning INTEGER NOT NULL, seen_at REAL NOT NULL,
                 PRIMARY KEY(agent, source, session_id, model));
+            CREATE TABLE IF NOT EXISTS usage_hour(
+                agent TEXT NOT NULL, source TEXT NOT NULL,
+                hour TEXT NOT NULL,
+                total INTEGER NOT NULL, events INTEGER NOT NULL,
+                PRIMARY KEY(agent, source, hour));
+            CREATE INDEX IF NOT EXISTS usage_hour_hour ON usage_hour(hour);
+            CREATE TABLE IF NOT EXISTS activity(
+                agent TEXT PRIMARY KEY, last_ts REAL NOT NULL);
         """)
         self.con.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
@@ -78,12 +86,15 @@ class Cache:
         self.con.commit()
 
     # --- usage rollup -------------------------------------------------------
-    def replace_usage(self, agent, path, agg):
+    def replace_usage(self, agent, path, agg, hours=None, last_ts=None):
         """Atomically replace all usage rows for one source.
 
         agg: {(session_id, model, day): (i, o, cr, cw, r, total, events)}
-        Used by the stateless agents (hermes ledger, zcode per-request rows):
-        a full re-aggregation per scan keeps past days stable and idempotent.
+        hours: {hour_bucket: (total, events)} — same accounting as usage.
+        last_ts: newest source timestamp seen (epoch seconds) for the
+        activity dot. Used by the stateless agents (hermes ledger, zcode
+        per-request rows): a full re-aggregation per scan keeps past days
+        stable and idempotent.
         """
         cur = self.con.cursor()
         cur.execute("DELETE FROM usage WHERE agent=? AND source=?", (agent, path))
@@ -93,12 +104,28 @@ class Cache:
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             [(agent, path, sid, model, d, *vals)
              for (sid, model, d), vals in agg.items()])
+        cur.execute("DELETE FROM usage_hour WHERE agent=? AND source=?",
+                    (agent, path))
+        if hours:
+            cur.executemany(
+                "INSERT INTO usage_hour(agent, source, hour, total, events)"
+                " VALUES(?,?,?,?,?)",
+                [(agent, path, h, t, e) for h, (t, e) in hours.items()])
+        if last_ts:
+            self._touch_activity(agent, last_ts)
         self.con.commit()
 
-    def add_usage_delta(self, agent, path, key, deltas):
+    def _touch_activity(self, agent, last_ts):
+        self.con.execute(
+            "INSERT INTO activity(agent, last_ts) VALUES(?,?)"
+            " ON CONFLICT(agent) DO UPDATE SET last_ts=excluded.last_ts"
+            " WHERE excluded.last_ts > activity.last_ts", (agent, last_ts))
+
+    def add_usage_delta(self, agent, path, key, deltas, hour=None, ts=None):
         """Accumulate one delta into the rollup (opencode incremental mode).
 
         key: (session_id, model, day); deltas: (i, o, cr, cw, r).
+        hour: hour bucket for this delta; ts: its epoch seconds.
         total = sum of all five (opencode counters are independent).
         """
         sid, model, day = key
@@ -115,6 +142,15 @@ class Cache:
             " reasoning=reasoning+excluded.reasoning,"
             " total=total+excluded.total, events=events+1",
             (agent, path, sid, model, day, i, o, cr, cw, r, total))
+        if hour is not None and total:
+            self.con.execute(
+                "INSERT INTO usage_hour(agent, source, hour, total, events)"
+                " VALUES(?,?,?,?,1)"
+                " ON CONFLICT(agent, source, hour) DO UPDATE SET"
+                " total=total+excluded.total, events=events+1",
+                (agent, path, hour, total))
+        if ts is not None:
+            self._touch_activity(agent, ts)
 
     # --- seen (delta state for cumulative sources) --------------------------
     def all_seen(self, agent, path):
@@ -215,3 +251,62 @@ class Cache:
 
     def last_scan_at(self):
         return self.con.execute("SELECT MAX(scanned_at) FROM sources").fetchone()[0]
+
+    # --- hourly / activity / breakdown queries ------------------------------
+    def hour_totals(self, start_hour, end_hour):
+        """[(hour, total)] GROUP BY hour over an inclusive bucket range
+        (hour buckets are 'YYYY-MM-DDTHH')."""
+        return self.con.execute(
+            "SELECT hour, SUM(total) FROM usage_hour"
+            " WHERE hour >= ? AND hour <= ? GROUP BY hour ORDER BY hour",
+            (start_hour, end_hour)).fetchall()
+
+    def best_hour(self):
+        """(hour, total) — best hour ever recorded, or None."""
+        return self.con.execute(
+            "SELECT hour, SUM(total) FROM usage_hour GROUP BY hour"
+            " ORDER BY SUM(total) DESC LIMIT 1").fetchone()
+
+    def agent_activity(self):
+        """{agent: last_seen_epoch_seconds} — newest source timestamp."""
+        return dict(self.con.execute(
+            "SELECT agent, last_ts FROM activity").fetchall())
+
+    def agent_window_counters(self, start_day, end_day):
+        """[(agent, i, o, cr, cw, r, total)] GROUP BY agent — counter
+        breakdown for a window. Counter semantics are PER AGENT (see
+        FINDINGS.md): hermes/zcode input stored NET, reasoning subset of
+        output; opencode all five independent."""
+        return self.con.execute(
+            "SELECT agent, SUM(input), SUM(output), SUM(cache_read),"
+            " SUM(cache_write), SUM(reasoning), SUM(total) FROM usage"
+            " WHERE day >= ? AND day <= ? GROUP BY agent"
+            " ORDER BY SUM(total) DESC", (start_day, end_day)).fetchall()
+
+    def top_models(self, start_day, end_day, limit=1):
+        """[(model, sessions, total)] ordered by total DESC."""
+        return self.con.execute(
+            "SELECT model, COUNT(DISTINCT session_id), SUM(total) FROM usage"
+            " WHERE day >= ? AND day <= ? GROUP BY model"
+            " ORDER BY SUM(total) DESC LIMIT ?",
+            (start_day, end_day, limit)).fetchall()
+
+    def biggest_session(self, start_day, end_day):
+        """(agent, session_id, model, total) — biggest single session in the
+        window, or None. Duration unavailable in cache (honest omission)."""
+        return self.con.execute(
+            "SELECT agent, session_id, model, SUM(total) FROM usage"
+            " WHERE day >= ? AND day <= ? GROUP BY agent, session_id"
+            " ORDER BY SUM(total) DESC LIMIT 1", (start_day, end_day)).fetchone()
+
+    def record_day(self):
+        """(day, total) — biggest day over ALL cached history, or None."""
+        return self.con.execute(
+            "SELECT day, SUM(total) FROM usage GROUP BY day"
+            " ORDER BY SUM(total) DESC LIMIT 1").fetchone()
+
+    def daily_totals_all(self):
+        """[(day, total)] over all history, chronological — streaks/recap."""
+        return self.con.execute(
+            "SELECT day, SUM(total) FROM usage GROUP BY day ORDER BY day"
+        ).fetchall()

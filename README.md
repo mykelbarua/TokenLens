@@ -74,6 +74,41 @@ unused since all three logos were found.
 
 Rebuild after adding an agent or moving icons: `python3 tools/build_icons.py`.
 
+## Stage 4: UI push (chart image, Pango typography, feature pack)
+
+The dropdown is glance-first, depth in submenus:
+
+- **Header chart**: 30-day bar chart as a base64 PNG (`image=`,
+  `imageWidth=320`), drawn with PIL (already installed; nothing installed).
+  Transparent background, one accent color, today highlighted amber, subtle
+  max-day label. Cached under `.cache/` keyed by a hash of the day data —
+  pixels regenerate only when the numbers change; any chart failure falls
+  back to a text-only dropdown (test-enforced).
+- **Typography**: dim small-caps section labels, today total `size=16384`
+  bold, green/red delta vs yesterday same-time, accent-colored 7-day
+  sparkline (`▁▂▃▄▅▆▇█`), stacked input/cache/output bar under the chart.
+- **Agent rows on the main dropdown**: logo image + name + green/dim active
+  dot (activity in the last 10 min) + per-agent colored share bar +
+  right-aligned total (monospace). Per-model detail moved to `Models today`.
+- **Burn / projection** (under the today total): current-hour pace, last
+  hour, projected 24h total + ETA to beat the record day — computed from
+  **hour buckets** stored at scan time (new `usage_hour` + `activity` cache
+  tables; hour grain comes from hermes `last_seen`, zcode `started_at`,
+  opencode `created`/`updated`). Honest approximation: the running hour is
+  extrapolated at its current pace; zero pace falls back to the previous
+  hour.
+- **Submenus**: `Models today`, day bars + agent rows for 7d/30d,
+  `Breakdown today/7d/30d` (fresh input, cache read/write, output, reasoning
+  with % and colored bars, cache hit rate, per-agent accounting formula
+  note — reasoning is never double-counted), `Records` (best day, best hour,
+  streak >100M, week-over-week, top models, biggest session, milestones,
+  provider split — labeled a guess from model-name prefixes), `Today by
+  hour` (24 bars, night hours visible), `Copy summary` (wl-copy/xclip, only
+  if present). Empty sections are hidden entirely.
+- **Costs**: status internal time ~27 ms (was ~15; the extra is a handful of
+  GROUP BY queries + cached-PNG reads) — still under the 100 ms budget,
+  cache-only, test-enforced.
+
 History: the cache holds each source's full history from the first scan
 (no backfill needed). Sources with less than 30 days of data are labelled
 as such rather than padded.

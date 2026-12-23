@@ -1,14 +1,16 @@
 """TokenLens CLI: doctor · scan · today · sessions · status. Plain output, result first."""
 import argparse
+import html
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
 from datetime import date, datetime, timedelta
 
-from . import discover
+from . import chart, discover
 from .cache import Cache
 from .icons import AGENT_EMOJI_FALLBACK, AGENT_ICONS
 from .collectors import (SchemaError, check_schema, scan_hermes,
@@ -332,6 +334,110 @@ def _agent_prefix(agent):
     return f"--{_clean(agent)}", ""
 
 
+# --- panel typography / feature-pack math -------------------------------------
+GREEN, RED, DIM, ACCENT = "#9ece6a", "#f7768e", "#565f89", "#7aa2f7"
+AGENT_COLORS = {"hermes": "#7aa2f7", "zcode": "#e0af68",
+                "opencode": "#9ece6a"}
+# Per-agent accounting (FINDINGS.md) — shown honestly in Breakdown footers.
+FORMULA_NOTES = {
+    "hermes": "input net of cache · reasoning ⊆ output (not added)",
+    "zcode": "input net of cache_read · reasoning ⊆ output (not added)",
+    "opencode": "counters independent · reasoning ADDED to total",
+}
+
+
+def _esc(s):
+    """Pango markup escaping — useMarkup is ON, so & < > must be entities
+    or a model name like 'A<B&Co' breaks the whole dropdown line."""
+    return html.escape(str(s), quote=False)
+
+
+def _span(text, color=None, size=None, weight=None, font=None):
+    attrs = ""
+    if color:
+        attrs += f' color="{color}"'
+    if size:
+        attrs += f' size="{size}"'
+    if weight:
+        attrs += f' weight="{weight}"'
+    if font:
+        attrs += f' font_family="{font}"'
+    return f"<span{attrs}>{text}</span>" if attrs else text
+
+
+def _spark(totals):
+    """▁▂▃▄▅▆▇█ sparkline over a chronological list, scaled to its max."""
+    chars = "▁▂▃▄▅▆▇█"
+    vmax = max(totals) if totals else 0
+    if vmax <= 0:
+        return chars[0] * len(totals)
+    return "".join(chars[min(7, 8 * v // vmax)] if v > 0 else chars[0]
+                   for v in totals)
+
+
+def burn_and_projection(cur_hour_total, prev_hour_total, elapsed_min,
+                        today_total):
+    """(rate/h, last-60-min, 24h projection) from hour buckets — honest
+    approximation: the running hour is extrapolated at its current pace;
+    zero pace falls back to the previous hour."""
+    em = max(0.0, min(60.0, float(elapsed_min)))
+    if em > 0 and cur_hour_total > 0:
+        rate = cur_hour_total / em * 60.0
+    elif prev_hour_total > 0:
+        rate = float(prev_hour_total)
+    else:
+        rate = 0.0
+    last60 = (prev_hour_total * (60.0 - em) / 60.0 + cur_hour_total
+              if em > 0 else float(prev_hour_total))
+    remaining_h = max(0.0, 24.0 - em / 60.0)
+    proj = today_total + rate * remaining_h
+    return rate, last60, proj
+
+
+def streak_gt(pairs, threshold, today_d):
+    """Consecutive days with total > threshold, ending today — or ending
+    yesterday when today hasn't crossed the line yet. pairs: [(day, total)]
+    chronological; a missing day breaks the streak."""
+    by = dict(pairs)
+    d = today_d
+    if by.get(d.strftime("%Y-%m-%d"), 0) <= threshold:
+        d -= timedelta(days=1)
+    n = 0
+    while by.get(d.strftime("%Y-%m-%d"), 0) > threshold:
+        n += 1
+        d -= timedelta(days=1)
+    return n
+
+
+def week_compare(pairs, today_d):
+    """(this_week_total, last_week_total, pct_delta|None) — Mon-based."""
+    by = dict(pairs)
+    monday = today_d - timedelta(days=today_d.weekday())
+    this = sum(by.get((monday + timedelta(days=i)).strftime("%Y-%m-%d"), 0)
+               for i in range(7))
+    last_mon = monday - timedelta(days=7)
+    last = sum(by.get((last_mon + timedelta(days=i)).strftime("%Y-%m-%d"), 0)
+               for i in range(7))
+    pct = (this - last) / last * 100.0 if last > 0 else None
+    return this, last, pct
+
+
+def milestone(cur, step):
+    """(next_round_target, progress_pct) for a round-number milestone."""
+    target = (int(cur) // step + 1) * step
+    return target, (cur / target * 100.0) if target else 0.0
+
+
+def provider_split(model_rows):
+    """[(provider, total)] guessed from the 'provider/model' name prefix —
+    always labeled a guess in the UI. model_rows: [(model, sessions, total)]"""
+    agg = {}
+    for model, _s, total in model_rows:
+        prov = model.split("/", 1)[0] if "/" in model else "(direct)"
+        agg[prov] = agg.get(prov, 0) + total
+    return sorted(agg.items(), key=lambda kv: -kv[1])
+
+
 def cmd_status(args):
     """Cache-only status for top-bar extensions. Never opens an agent DB,
     never scans. Every total is a SQLite SUM/GROUP BY aggregate — rows are
@@ -378,6 +484,59 @@ def cmd_status(args):
             {"model": model, "sessions": nsess, "input": i, "output": o,
              "cache_read": cr, "cache_write": cw, "reasoning": r,
              "total": tot})
+
+    # --- feature pack (every number from cache SQL) ------------------------
+    lt = time.localtime()
+    cur_h = lt.tm_hour
+    elapsed_min = lt.tm_min + lt.tm_sec / 60.0
+    hours_today = dict(cache.hour_totals(f"{day}T00", f"{day}T23"))
+    hours_yday = dict(cache.hour_totals(f"{yday}T00", f"{yday}T23"))
+    prev_key = (f"{day}T{cur_h - 1:02d}" if cur_h > 0 else f"{yday}T23")
+    prev_rows = cache.hour_totals(prev_key, prev_key)
+    cur_hour_total = hours_today.get(f"{day}T{cur_h:02d}", 0)
+    prev_hour_total = prev_rows[0][1] if prev_rows else 0
+    rate_h, last60, proj = burn_and_projection(
+        cur_hour_total, prev_hour_total, elapsed_min, summary["total"])
+    activity = cache.agent_activity()
+    counters_today = cache.agent_window_counters(day, day)
+    counters7 = cache.agent_window_counters(start7, day)
+    counters30 = cache.agent_window_counters(start30, day)
+    top_model_today = cache.top_models(day, day, 1)
+    top_model_7 = cache.top_models(start7, day, 1)
+    top_model_30 = cache.top_models(start30, day, 1)
+    biggest = cache.biggest_session(day, day)
+    record = cache.record_day()
+    daily_all = cache.daily_totals_all()
+    best_hr = cache.best_hour()
+    streak = streak_gt(daily_all, 100_000_000, today_d)
+    w_this, w_last, w_pct = week_compare(daily_all, today_d)
+    month_total = cache.window_totals(day[:8] + "01", day)[0]
+    m_today, m_today_pct = milestone(summary["total"], 50_000_000)
+    m_month, m_month_pct = milestone(month_total, 1_000_000_000)
+    models30 = cache.top_models(start30, day, 500)
+    prov30 = provider_split(models30)
+    copy_cmd = shutil.which("wl-copy") or shutil.which("xclip")
+
+    # header chart + stacked breakdown bar — PNGs cached by data hash so
+    # pixels regenerate only when the numbers change (all inside the
+    # <100 ms budget; failures fall back to text-only rendering).
+    chart_b64 = stacked_b64 = chart_cached = None
+    try:
+        chrono30 = list(reversed(days30))            # chronological
+        chart_key = "|".join(chrono30) + f"|{summary['total']}"
+        chart_b64, chart_cached = chart.cached_png(
+            "chart30", chart_key,
+            lambda: chart.render_daily_chart(
+                chrono30, [daily30.get(d, 0) for d in chrono30], day))
+        segs = [(name, sum(c[idx] for c in counters_today),
+                 chart.SEGMENT_COLORS[name])
+                for name, idx in (("input", 1), ("cache_read", 3),
+                                  ("cache_write", 4), ("output", 2))]
+        stacked_b64, _ = chart.cached_png(
+            "stacked", repr(segs[:2]),
+            lambda: chart.render_stacked(segs))
+    except Exception:
+        chart_b64 = stacked_b64 = None
     elapsed_ms = (time.monotonic() - t0) * 1000.0
 
     if args.json:
@@ -409,6 +568,60 @@ def cmd_status(args):
             "history": {a: {"earliest": r[1], "latest": r[2], "days": r[3]}
                         for a, r in hist.items()},
             "icons": {name: name in AGENT_ICONS for name in agent_names},
+            "burn": {"cur_hour": cur_hour_total, "prev_hour": prev_hour_total,
+                     "rate_per_h": round(rate_h), "last60": round(last60)},
+            "projection_today": round(proj),
+            "hourly_today": [{"hour": f"{h:02d}:00",
+                              "total": hours_today.get(f"{day}T{h:02d}", 0)}
+                             for h in range(24)],
+            "activity": {a: {"last_ts":
+                             datetime.fromtimestamp(ts).astimezone()
+                             .isoformat(timespec="seconds"),
+                             "active_10m": (time.time() - ts) <= 600}
+                         for a, ts in activity.items()},
+            "records": {
+                "record_day": {"day": record[0], "total": record[1]}
+                if record else None,
+                "best_hour": {"hour": best_hr[0], "total": best_hr[1]}
+                if best_hr else None,
+                "streak_days_gt100m": streak,
+                "week_this": w_this, "week_last": w_last,
+                "week_pct": round(w_pct, 1) if w_pct is not None else None,
+                "biggest_session_today": {
+                    "agent": biggest[0], "session_id": biggest[1],
+                    "model": biggest[2], "total": biggest[3]}
+                if biggest else None,
+                "top_model_today": ({"model": top_model_today[0][0],
+                                     "total": top_model_today[0][2]}
+                                    if top_model_today else None),
+                "top_model_7d": ({"model": top_model_7[0][0],
+                                  "total": top_model_7[0][2]}
+                                 if top_model_7 else None),
+                "top_model_30d": ({"model": top_model_30[0][0],
+                                   "total": top_model_30[0][2]}
+                                  if top_model_30 else None),
+                "milestones": {
+                    "today_next": m_today,
+                    "today_pct": round(m_today_pct, 1),
+                    "month_total": month_total,
+                    "month_next": m_month,
+                    "month_pct": round(m_month_pct, 1)},
+                "providers30_guess": [{"provider": p, "total": t}
+                                      for p, t in prov30]},
+            "breakdown": {
+                "today": [{"agent": a, "input": i, "output": o,
+                           "cache_read": cr, "cache_write": cw,
+                           "reasoning": r, "total": t}
+                          for a, i, o, cr, cw, r, t in counters_today],
+                "7d": [{"agent": a, "input": i, "output": o,
+                        "cache_read": cr, "cache_write": cw,
+                        "reasoning": r, "total": t}
+                       for a, i, o, cr, cw, r, t in counters7],
+                "30d": [{"agent": a, "input": i, "output": o,
+                         "cache_read": cr, "cache_write": cw,
+                         "reasoning": r, "total": t}
+                        for a, i, o, cr, cw, r, t in counters30]},
+            "chart_cached": chart_cached if chart_b64 else None,
             "agents": [
                 {"agent": name,
                  "total": today_agents[name][2] if name in today_agents else 0,
@@ -435,52 +648,137 @@ def cmd_status(args):
 
     if args.argos:
         # Argos (p-e-w/argos) / BitBar plugin format. Button = compact today
-        # total only. Dropdown: summary | daily bars | agent splits | footer.
-        # '--' = level-1 submenu, '----' = level-2 (verified against Argos
-        # utilities.js parseLine: menuLevel = leadingDashes / 2).
-        # 'unescape=false' disables Argos whitespace-compression so columns
-        # stay aligned; 'font=monospace' on bar lines. Stale: amber button +
-        # red STALE item. Zero-agent lines hidden (SQL only returns agents
-        # with rows in the window).
+        # total only. Dropdown: ADHD-glance first (today big, burn, projection,
+        # chart image, sparkline, agent rows) — depth lives in submenus.
+        # '--' = level-1 submenu, '----' = level-2 (utilities.js parseLine:
+        # menuLevel = leadingDashes / 2). Pango markup is ON by default, so
+        # every dynamic string goes through _esc(); everything right of the
+        # first '|' is the attribute region → attributes stay LAST on a line.
+        # 'unescape=false' disables whitespace-compression so columns align.
+        # Stale: amber button + red STALE item. Zero-agent lines hidden.
+        def img_attr(agent):
+            b64 = AGENT_ICONS.get(agent)
+            return f" | image='{b64}'" if b64 else ""
+
         button = _human(summary["total"])
         if stale:
             button += " | color=#e5a50a"
         print(button)
         print("---")
-        for label, w in (("Today", (summary["total"], summary["sessions"])),
-                         ("Yesterday", w_yday), ("7 days", w_7),
-                         ("30 days", w_30)):
-            print(f"{label:<13}{_human(w[0])} | unescape=false")
+        print(_span("TODAY", color=DIM, size="8192") + " | unescape=false")
+        big = _span(_human(summary["total"]), size="16384", weight="bold")
+        y_same = sum(v for h, v in hours_yday.items() if int(h[11:]) <= cur_h)
+        if y_same > 0:
+            d = (summary["total"] - y_same) / y_same * 100.0
+            big += (" " + _span(
+                f"{'▲' if d >= 0 else '▼'} {abs(d):.0f}% vs yday",
+                color=GREEN if d >= 0 else RED, size="8192"))
+        print(big + " | unescape=false")
+        if hours_today or prev_hour_total or cur_hour_total:
+            print(f"{_span('BURN', color=DIM, size='8192')} "
+                  f"{_span(_human(rate_h) + '/h', weight='bold')} · "
+                  f"this hr {_human(cur_hour_total)} · last hr "
+                  f"{_human(prev_hour_total)} | unescape=false")
+            proj_bits = [f"today ~{_span(_human(proj), weight='bold')}"]
+            if record:
+                if record[1] > summary["total"] and rate_h > 0:
+                    need_min = (record[1] - summary["total"]) / rate_h * 60.0
+                    eta_ts = time.time() + need_min * 60
+                    proj_bits.append(
+                        f"{_span('rec ' + _human(record[1]) + ' '
+                                 + _day_label(record[0]), color=DIM)}")
+                    proj_bits.append(f"beat at {_hhmm(eta_ts)}")
+                else:
+                    proj_bits.append(
+                        _span("record beaten ✓", color=GREEN))
+            print(f"{_span('PROJ', color=DIM, size='8192')} "
+                  + " · ".join(proj_bits) + " | unescape=false")
+        if chart_b64:
+            print(f"{_span('LAST 30 DAYS', color=DIM, size='8192')}"
+                  f" | image='{chart_b64}' imageWidth=320 unescape=false")
+        chrono7 = [daily7.get(d, 0) for d in reversed(days7)]
+        print(f"{_span('7D', color=DIM, size='8192')} "
+              + _span(_spark(chrono7), color=ACCENT, font="monospace")
+              + " | unescape=false")
+        if stacked_b64:
+            print(f"{_span('IN·CACHE·OUT', color=DIM, size='8192')}"
+                  f" | image='{stacked_b64}' imageWidth=320 unescape=false")
+        # agent rows on the MAIN dropdown: logo + name + active dot + share
+        # bar + total (logo first — real files from this PC only).
+        tmax = max([a[2] for a in summary["agents"]] + [0]) or 1
+        for agent, _nsess, atot in ((r[0], r[1], r[2])
+                                    for r in summary["agents"]):
+            if atot <= 0:
+                continue
+            ts = activity.get(agent)
+            dot = ""
+            if ts is not None:
+                active = (time.time() - ts) <= 600
+                dot = _span("● ", color=GREEN if active else DIM)
+            name = _esc(agent).ljust(9)
+            bar = _span(_bar(atot, tmax),
+                        color=AGENT_COLORS.get(agent, ACCENT))
+            total = _human(atot).rjust(7)
+            lead = "" if AGENT_ICONS.get(agent) else \
+                AGENT_EMOJI_FALLBACK.get(agent, "•") + " "
+            row_txt = _span(name + " " + bar + " " + total,
+                            font="monospace")
+            print(f"{lead}{dot}{row_txt}{img_attr(agent)} unescape=false")
         print("---")
+        def breakdown_section(rows, label):
+            grand = sum(c[6] for c in rows)
+            if grand <= 0:
+                return
+            print(f"Breakdown {label}")
+            for agent, i, o, cr, cw, r, t in rows:
+                if t <= 0:
+                    continue
+                prefix, attr = _agent_prefix(agent)
+                hit = cr / (i + cr) * 100 if (i + cr) > 0 else 0.0
+                print(f"{prefix} — {_human(t)} · hit {hit:.0f}%{attr}")
+                for label, val, col in (("fresh in", i, "#7aa2f7"),
+                                        ("cache rd", cr, "#509e8f"),
+                                        ("cache wr", cw, "#9d7cd8"),
+                                        ("output", o, "#9ece6a"),
+                                        ("reasoning", r, "#565f89")):
+                    pct = val / t * 100 if t else 0.0
+                    print(f"----{_esc(label):<9} "
+                          f"{_span(_bar(pct, 100), color=col)} "
+                          f"{_human(val).rjust(7)} {pct:4.0f}%"
+                          " | unescape=false font=monospace")
+                note = FORMULA_NOTES.get(agent)
+                if note:
+                    print(f"----{_esc(note)}")
+            print(f"----total {_human(grand)} — reasoning never double-"
+                  "counted | unescape=false")
+        if any(a[2] > 0 for a in summary["agents"]):
+            print("Models today")
+            for agent, nsess, atot in ((r[0], r[1], r[2])
+                                       for r in summary["agents"]):
+                if atot <= 0:
+                    continue
+                prefix, attr = _agent_prefix(agent)
+                print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
+                for m in models_by_agent.get(agent, []):
+                    if m["total"] <= 0:
+                        continue
+                    print(f"----{_esc(m['model'])} — {_human(m['total'])}"
+                          f" · {_sess(m['sessions'])}")
         print("Last 7 days")
         vmax7 = max([daily7.get(d, 0) for d in days7] + [0])
         for d in days7:
             v = daily7.get(d, 0)
             print(f"--{_day_label(d)}  {_bar(v, vmax7)}  {_human(v)}"
                   f" | unescape=false font=monospace")
+        for agent, nsess, atot, _dy in ag7:
+            prefix, attr = _agent_prefix(agent)
+            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
         print("Last 30 days")
         vmax30 = max([daily30.get(d, 0) for d in days30] + [0])
         for d in days30:
             v = daily30.get(d, 0)
             print(f"--{_day_label(d)}  {_bar(v, vmax30)}  {_human(v)}"
                   f" | unescape=false font=monospace")
-        print("Agents today")
-        for agent, nsess, atot in ((r[0], r[1], r[2])
-                                   for r in summary["agents"]):
-            if atot <= 0:
-                continue
-            prefix, attr = _agent_prefix(agent)
-            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
-            for m in models_by_agent.get(agent, []):
-                if m["total"] <= 0:
-                    continue
-                print(f"----{_clean(m['model'])} — {_human(m['total'])}"
-                      f" · {_sess(m['sessions'])}")
-        print("Agents 7d")
-        for agent, nsess, atot, _dy in ag7:
-            prefix, attr = _agent_prefix(agent)
-            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
-        print("Agents 30d")
         for agent, nsess, atot, dy in ag30:
             prefix, attr = _agent_prefix(agent)
             # NOTE: the attribute must stay LAST — everything after the
@@ -488,10 +786,62 @@ def cmd_status(args):
             # to precede it or it would be swallowed.
             print(f"{prefix} — {_human(atot)} · {_sess(nsess)}"
                   f"{_days_note(dy)}{attr}")
+        breakdown_section(counters_today, "today")
+        breakdown_section(counters7, "7d")
+        breakdown_section(counters30, "30d")
+        print("Records")
+        if record:
+            print(f"--Best day: {_human(record[1])} "
+                  f"({_day_label(record[0])} {record[0][:7]})")
+        if best_hr:
+            print(f"--Best hour: {_human(best_hr[1])} "
+                  f"({best_hr[0][5:13].replace('T', ' ')}:00)")
+        if streak:
+            print(f"--Streak: {streak} day{'s' if streak != 1 else ''} >100M")
+        if w_pct is not None:
+            print(f"--This week: {_human(w_this)} "
+                  + _span(("+" if w_pct >= 0 else "") + f"{w_pct:.0f}%",
+                          color=GREEN if w_pct >= 0 else RED)
+                  + f" vs last {_human(w_last)} | unescape=false")
+        for wl, tm, tot in (("Top model today", top_model_today,
+                             summary["total"]),
+                            ("Top model 7d", top_model_7, w_7[0]),
+                            ("Top model 30d", top_model_30, w_30[0])):
+            if tm:
+                share = tm[0][2] / tot * 100 if tot else 0
+                print(f"--{wl}: {_esc(_trunc(tm[0][0], 26))} "
+                      f"{_human(tm[0][2])} ({share:.0f}%)")
+        if biggest:
+            print(f"--Biggest session today: {_human(biggest[3])} · "
+                  f"{_esc(biggest[0])} · {_esc(_trunc(biggest[2], 20))}")
+            print("----duration unavailable in cache")
+        if summary["total"] > 0:
+            print(f"--Today → {_human(m_today)}: {_bar(m_today_pct, 100)} "
+                  f"{m_today_pct:.0f}% | unescape=false font=monospace")
+        if month_total > 0:
+            print(f"--Month → {_human(m_month)}: {_bar(m_month_pct, 100)} "
+                  f"{m_month_pct:.0f}% ({_human(month_total)} so far)"
+                  " | unescape=false font=monospace")
+        if prov30:
+            bits = " · ".join(f"{_esc(_trunc(p, 14))} {_human(t)}"
+                              for p, t in prov30[:4])
+            print(f"--Providers (guess): {bits}")
+        vmaxh = max(list(hours_today.values()) + [0])
+        if vmaxh > 0:
+            print("Today by hour")
+            for h in range(24):
+                v = hours_today.get(f"{day}T{h:02d}", 0)
+                print(f"--{h:02d}:00  {_bar(v, vmaxh)}  {_human(v)}"
+                      f" | unescape=false font=monospace")
+        if copy_cmd:
+            pipe = (f"| {copy_cmd}" if copy_cmd.endswith("wl-copy")
+                    else "| xclip -selection clipboard")
+            print(f"Copy summary | bash='{SCAN_CMD} status {pipe}'"
+                  " terminal=false")
         print("---")
         print(f"Last scan: {_hhmm(last_scan)} ({_age_text(last_scan)})")
         if stale:
-            print("STALE: " + "; ".join(_clean(r) for r in stale_reasons)
+            print("STALE: " + "; ".join(_esc(r) for r in stale_reasons)
                   + " | color=red")
         print("Refresh | refresh=true")
         print(f"Scan now | bash='{SCAN_CMD} scan' terminal=false refresh=true")
@@ -533,6 +883,15 @@ def cmd_status(args):
     for agent, nsess, atot, dy in ag30:
         print(f"  {agent:<12} {atot:>15,} · {nsess:>4} sessions"
               f"{_days_note(dy)}")
+    if hours_today or prev_hour_total or cur_hour_total:
+        print(f"burn: {rate_h:>15,.0f}/h · this hr {cur_hour_total:,}"
+              f" · last hr {prev_hour_total:,}")
+        print(f"projection today ~{proj:>13,.0f}")
+    if record:
+        print(f"record day: {record[1]:,} on {record[0]}"
+              f" · streak >100M: {streak}d")
+        if best_hr:
+            print(f"best hour: {best_hr[1]:,} at {best_hr[0]}")
     print("history (cache):")
     for agent in sorted(hist):
         r = hist[agent]

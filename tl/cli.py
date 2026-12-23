@@ -1,10 +1,12 @@
-"""TokenLens CLI: doctor · scan · today · sessions. Plain output, result first."""
+"""TokenLens CLI: doctor · scan · today · sessions · status. Plain output, result first."""
 import argparse
+import json
 import os
 import re
 import sqlite3
 import sys
 import time
+from datetime import datetime
 
 from . import discover
 from .cache import Cache
@@ -14,6 +16,12 @@ from .db import file_state
 
 MARKS = {"scanned": "ok  ", "skipped": "skip", "missing": "MISS",
          "schema-error": "ERR ", "busy": "BUSY"}
+
+# Path of the CLI entry script (for Argos "run scan" menu action).
+SCAN_CMD = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tokenlens")
+
+STALE_AFTER_S = 24 * 3600  # a cache older than this is marked stale too
 
 
 def cache_path():
@@ -35,20 +43,34 @@ def _stamp(ts, fmt="%Y-%m-%d %H:%M:%S"):
     return time.strftime(fmt, time.localtime(ts)) if ts else "never"
 
 
-def _staleness(cache):
+def _source_states(cache):
+    """Per discovered source: (agent, path, state, registry_row).
+
+    State is decided by os.stat fingerprint comparison ONLY — no agent
+    database is ever opened here (status must stay cache-only).
+    """
     out = []
     for agent, path in discover.all_sources():
         row = cache.source_state(agent, path)
         try:
             mtime, size = file_state(path)
         except OSError:
-            out.append((agent, path, "missing"))
+            out.append((agent, path, "missing", None))
             continue
         if row is None:
-            out.append((agent, path, "never scanned"))
+            state = "never scanned"
+        elif row[4] != "ok":
+            state = f"scan {row[4]}"
         elif (row[0], row[1]) != (mtime, size):
-            out.append((agent, path, "changed"))
+            state = "changed"
+        else:
+            state = "fresh"
+        out.append((agent, path, state, row))
     return out
+
+
+def _staleness(cache):
+    return [(a, p, s) for a, p, s, _ in _source_states(cache) if s != "fresh"]
 
 
 def _scan_one(cache, agent, path, force=False, progress=None):
@@ -191,7 +213,7 @@ def cmd_today(args):
         if agent != cur_agent:
             cur_agent = agent
             a = next(x for x in agents if x[0] == agent)
-            print(f"{agent:<10} {a[2]:>13,} · {a[1]} sessions")
+            print(f"{agent:<10} {a[2]:>13,} · {_sess(a[1])}")
         print(f"  {_trunc(model, 26):<26} {tot:>12,} · {nsess:>2} sess ·"
               f" in {i:>11,} · out {o:>10,} · cr {cr:>12,} · cw {cw:>9,}"
               f" · rsn {r:>10,}")
@@ -234,6 +256,158 @@ def cmd_sessions(args):
     return 0
 
 
+# --- status (cache-only bar feed) ----------------------------------------------
+def _human(n):
+    """Compact number for the panel button: 270713318 -> '270.7M'."""
+    n = int(n)
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.1f}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.1f}k"
+    return str(n)
+
+
+def _age_s(ts):
+    return max(0.0, time.time() - ts) if ts else None
+
+
+def _age_text(ts):
+    s = _age_s(ts)
+    if s is None:
+        return "never"
+    if s < 90:
+        return "just now"
+    if s < 5400:
+        return f"{s / 60:.0f}m ago"
+    if s < 86400:
+        return f"{s / 3600:.1f}h ago"
+    return f"{s / 86400:.1f}d ago"
+
+
+def _clean(s):
+    """Argos/JSON safety: '|' separates attributes, newlines break lines."""
+    return str(s).replace("|", "/").replace("\n", " ").replace("\r", " ")
+
+
+def _sess(n):
+    return f"{n} session" if n == 1 else f"{n} sessions"
+
+
+def cmd_status(args):
+    """Cache-only status for top-bar extensions. Never opens an agent DB,
+    never scans. Totals come from SQLite SUM/GROUP BY (cache.day_summary)."""
+    t0 = time.monotonic()
+    cache = Cache(cache_path())
+    day = time.strftime("%Y-%m-%d", time.localtime())
+    summary = cache.day_summary(day)
+    states = _source_states(cache)
+    last_scan = cache.last_scan_at()
+    age = _age_s(last_scan)
+
+    stale_reasons = [f"{a}:{_short(p)} {s}" for a, p, s, _ in states
+                     if s != "fresh"]
+    if last_scan is None:
+        stale_reasons = stale_reasons or ["cache never scanned"]
+    elif age > STALE_AFTER_S:
+        stale_reasons.append(f"last scan {_age_text(last_scan)}")
+    stale = bool(stale_reasons)
+
+    today_agents = {r[0]: r for r in summary["agents"]}
+    agent_names = sorted({a for a, _, _, _ in states} | set(today_agents))
+    models_by_agent = {}
+    for agent, model, nsess, i, o, cr, cw, r, tot in summary["models"]:
+        models_by_agent.setdefault(agent, []).append(
+            {"model": model, "sessions": nsess, "input": i, "output": o,
+             "cache_read": cr, "cache_write": cw, "reasoning": r,
+             "total": tot})
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+    if args.json:
+        payload = {
+            "ok": True,
+            "today": day,
+            "generated_at": datetime.now().astimezone().isoformat(
+                timespec="seconds"),
+            "total": summary["total"],
+            "sessions": summary["sessions"],
+            "agents": [
+                {"agent": name,
+                 "total": today_agents[name][2] if name in today_agents else 0,
+                 "sessions": (today_agents[name][1]
+                              if name in today_agents else 0),
+                 "models": models_by_agent.get(name, [])}
+                for name in agent_names],
+            "last_scan": (datetime.fromtimestamp(last_scan).astimezone()
+                          .isoformat(timespec="seconds")
+                          if last_scan else None),
+            "last_scan_age_s": round(age, 1) if age is not None else None,
+            "stale": stale,
+            "stale_reasons": stale_reasons,
+            "sources": [{"agent": a, "path": p, "state": s,
+                         "scanned_at": row[2] if row else None,
+                         "rows_seen": row[3] if row else None,
+                         "scan_status": row[4] if row else None}
+                        for a, p, s, row in states],
+            "elapsed_ms": round(elapsed_ms, 2),
+        }
+        print(json.dumps(payload, indent=2))
+        cache.close()
+        return 0
+
+    if args.argos:
+        # Argos (p-e-w/argos) / BitBar plugin format: button line(s) above
+        # the first '---' separator, dropdown items below, '--' = submenu.
+        button = f"{_human(summary['total'])} tokens today"
+        if stale:
+            button += " · stale | color=#e5a50a"
+        print(button)
+        print("---")
+        print(f"Today: {summary['total']:,} tokens"
+              f" · {_sess(summary['sessions'])}")
+        for name in agent_names:
+            a = today_agents.get(name)
+            print(f"{_clean(name)} — {(a[2] if a else 0):,}"
+                  f" · {_sess(a[1] if a else 0)}")
+            for m in models_by_agent.get(name, []):
+                print(f"--{_clean(m['model'])} — {m['total']:,}"
+                      f" · {_sess(m['sessions'])}")
+        print("---")
+        print(f"Last scan: {_stamp(last_scan) if last_scan else 'never'}"
+              f" ({_age_text(last_scan)})")
+        if stale:
+            print("STALE: " + "; ".join(_clean(r) for r in stale_reasons)
+                  + " | color=red")
+            print(f"Run tokenlens scan | bash='{SCAN_CMD} scan'"
+                  f" terminal=false refresh=true")
+        cache.close()
+        return 0
+
+    # plain terminal output
+    top = (f"{summary['total']:,} tokens today"
+           f" · {_sess(summary['sessions'])}")
+    if stale:
+        top += "  [STALE]"
+    print(f"TokenLens status — {day} · cache-only · {elapsed_ms:.1f} ms")
+    print(top)
+    for name in agent_names:
+        a = today_agents.get(name)
+        print(f"  {name:<12} {(a[2] if a else 0):>13,}"
+              f" · {_sess(a[1] if a else 0):>12}")
+        for m in models_by_agent.get(name, []):
+            print(f"    {_trunc(m['model'], 30):<30} {m['total']:>13,}"
+                  f" · {_sess(m['sessions']):>12}")
+    print(f"  last scan: {_stamp(last_scan) if last_scan else 'never'}"
+          f" ({_age_text(last_scan)})")
+    if stale:
+        for r in stale_reasons:
+            print(f"  STALE: {_clean(r)}")
+        print(f"  fix: {SCAN_CMD} scan")
+    cache.close()
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="tokenlens",
@@ -254,9 +428,17 @@ def main(argv=None):
     pt.add_argument("--date", help="YYYY-MM-DD (default: today, local)")
     psl = sub.add_parser("sessions", help="top sessions by total tokens")
     psl.add_argument("--limit", type=int, default=20)
+    pst = sub.add_parser(
+        "status",
+        help="cache-only bar feed for top-bar extensions (never scans)")
+    g = pst.add_mutually_exclusive_group()
+    g.add_argument("--json", action="store_true",
+                   help="machine-readable output (includes elapsed_ms)")
+    g.add_argument("--argos", action="store_true",
+                   help="Argos/BitBar panel format (p-e-w/argos GNOME ext)")
     args = p.parse_args(argv)
     return {"doctor": cmd_doctor, "scan": cmd_scan, "today": cmd_today,
-            "sessions": cmd_sessions}[args.cmd](args)
+            "sessions": cmd_sessions, "status": cmd_status}[args.cmd](args)
 
 
 if __name__ == "__main__":

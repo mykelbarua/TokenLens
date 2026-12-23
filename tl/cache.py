@@ -135,8 +135,15 @@ class Cache:
             (agent, path, sid, model, i, o, cr, cw, r, seen_at or time.time()))
 
     # --- reporting queries ----------------------------------------------------
-    def day_usage(self, day):
-        """(agent_rows, model_rows, session_count) for one local day."""
+    def day_summary(self, day):
+        """All totals computed INSIDE SQLite (SUM/GROUP BY) — never by
+        fetching rows and looping in Python. Returns a dict."""
+        total = self.con.execute(
+            "SELECT COALESCE(SUM(total), 0) FROM usage WHERE day=?",
+            (day,)).fetchone()[0]
+        sessions = self.con.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM usage"
+            " WHERE day=?)", (day,)).fetchone()[0]
         agents = self.con.execute(
             "SELECT agent, COUNT(DISTINCT session_id), SUM(total)"
             " FROM usage WHERE day=? GROUP BY agent ORDER BY SUM(total) DESC",
@@ -147,10 +154,13 @@ class Cache:
             " SUM(total)"
             " FROM usage WHERE day=? GROUP BY agent, model"
             " ORDER BY agent, SUM(total) DESC", (day,)).fetchall()
-        sessions = self.con.execute(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM usage"
-            " WHERE day=?)", (day,)).fetchone()[0]
-        return agents, models, sessions
+        return {"total": total, "sessions": sessions,
+                "agents": agents, "models": models}
+
+    def day_usage(self, day):
+        """(agent_rows, model_rows, session_count) for one local day."""
+        s = self.day_summary(day)
+        return s["agents"], s["models"], s["sessions"]
 
     def top_sessions(self, limit):
         return self.con.execute(

@@ -10,9 +10,35 @@ no network, no installs, no dollar costs, no GUI.
     ~/tokenlens/tokenlens scan              # incremental scan (cache by file mtime/size)
     ~/tokenlens/tokenlens today             # per-agent + per-model totals for today
     ~/tokenlens/tokenlens sessions --limit 20
+    ~/tokenlens/tokenlens status            # cache-only bar feed (top bar)
+    ~/tokenlens/tokenlens status --json     #   machine-readable (+ elapsed_ms)
+    ~/tokenlens/tokenlens status --argos    #   Argos/BitBar panel format
 
-`today`/`sessions` read the cache and warn when a source changed since the last
-scan. `scan` is safe to rerun anytime; `--force` rescans everything.
+`today`/`sessions`/`status` read the cache and warn when a source changed
+since the last scan. `scan` is safe to rerun anytime; unchanged files are
+skipped by mtime/size fingerprint; `--force` rescans everything.
+
+## Top bar (Argos) — prepared, NOT installed
+
+`status` is the feed for the top-bar extension. It is **cache-only**: it never
+opens an agent database and never scans (enforced by a unit test that fails if
+`status` touches `ro_open` or any scanner). All totals are computed inside
+SQLite with SUM/GROUP BY — rows are never fetched and looped in Python.
+Full process: ~60 ms wall, ~20 MB peak RSS.
+
+- `--argos` prints the [p-e-w/argos](https://github.com/p-e-w/argos) (GNOME
+  Shell) / BitBar plugin format: button line = today's total (compact, e.g.
+  `299.3M tokens today`), dropdown = per-agent totals with per-model `--`
+  submenus, last-scan time, and — when a source changed since the last scan —
+  a red `STALE` item plus a click-to-run `tokenlens scan` action.
+- `--json` returns the same data plus per-counter breakdowns (input/output/
+  cache_read/cache_write/reasoning per model), per-source states, and
+  `elapsed_ms`.
+
+Note: the Hermes DB is live while you chat, so `status` will often report
+STALE right after activity — that is honest (numbers are as of the last
+scan). Keeping the bar fresh requires a periodic scan (timer/cron) — deferred
+until explicitly requested.
 
 ## What counts as what (full proof: FINDINGS.md)
 
@@ -38,7 +64,9 @@ tracking (first sight → creation date, growth → update date).
 
     cd ~/tokenlens && python3 -m unittest discover -s tests -t . -v
 
-28 tests with synthetic fixture DBs (real data never touched).
+38 tests with synthetic fixture DBs (real data never touched by tests),
+including a cache-only enforcement test for `status` and the
+skip-unchanged-files rule for `scan`.
 
 ## Layout
 

@@ -7,6 +7,19 @@ All agent DBs opened read-only; token columns/ids/timestamps only.
 
 ## Result: ALL PASS — every counter matches exactly
 
+### Total formulas (verified — full citations in FINDINGS.md)
+
+- hermes: `total = input + output + cache_read + cache_write`; reasoning is a
+  **subset of output, not added** — source `usage_pricing.py:743-750` reads
+  reasoning from output-side detail fields only; 0/1177 rows violate.
+- zcode: `total = (input − cache_read) + cache_read + cache_write + output`;
+  reasoning **not added** (subset of output) — DB identities:
+  provider_total == input+output on 10733/10733 cache rows; 0 reasoning>output
+  rows (no readable CLI source on disk; proofs are the DB identities).
+- opencode: `total = input + output + reasoning + cache_read + cache_write`;
+  reasoning **added** (independent counter) — 7 rows reasoning > input+output
+  make any subset relation impossible.
+
 ### Hermes · `local-e6dafb7b…dc4b` (deepseek-v4.1-flash, 56 calls, ended 2026-12-16 19:31)
 
 | counter     | TokenLens | direct SQL (ledger) | match |

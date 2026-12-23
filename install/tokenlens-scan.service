@@ -1,0 +1,8 @@
+[Unit]
+Description=TokenLens incremental scan (top-bar cache refresh)
+
+[Service]
+Type=oneshot
+ExecStart=/home/sakib/tokenlens/tokenlens scan --quiet
+MemoryMax=128M
+Nice=10

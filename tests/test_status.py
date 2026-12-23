@@ -103,6 +103,7 @@ class TestStatus(TlTest):
         self.assertTrue(any("zcode" in r and "changed" in r
                             for r in payload["stale_reasons"]))
         argos = self.run_status("--argos")
+        self.assertTrue(argos.startswith("0 | color=#e5a50a"))  # stale button
         self.assertIn("STALE", argos)
         self.assertIn("color=red", argos)
         self.assertIn("Run tokenlens scan", argos)
@@ -124,7 +125,9 @@ class TestStatus(TlTest):
         self.assertEqual(payload["agents"], [])
         self.assertTrue(payload["stale"])  # never scanned
         argos = self.run_status("--argos")
-        self.assertIn("0 tokens today", argos)
+        # empty cache is "never scanned" -> stale -> amber-marked button
+        self.assertEqual(argos.splitlines()[0], "0 | color=#e5a50a")
+        self.assertIn("Today: 0 tokens", argos)
         plain = self.run_status()
         self.assertIn("0 tokens today", plain)
         self.assertIn("cache-only", plain)
@@ -132,8 +135,8 @@ class TestStatus(TlTest):
     def test_argos_format(self):
         self.seed()
         lines = self.run_status("--argos").splitlines()
-        # button line above first separator
-        self.assertEqual(lines[0], "425 tokens today")
+        # button line above first separator: compact number only
+        self.assertEqual(lines[0], "425")
         self.assertNotIn("|", lines[0])  # fresh -> no attributes
         self.assertEqual(lines[1], "---")
         self.assertIn("Today: 425 tokens · 2 sessions", lines)
@@ -142,6 +145,7 @@ class TestStatus(TlTest):
         self.assertIn("--m2 — 220 · 1 session", lines)   # singular correct
         self.assertIn("---", lines[2:])                    # footer separator
         self.assertTrue(any(l.startswith("Last scan:") for l in lines))
+        self.assertIn("Refresh | refresh=true", lines)     # cache-only refresh
         # no stray pipes outside attribute separators
         for l in lines:
             self.assertLessEqual(l.count("|"), 1)

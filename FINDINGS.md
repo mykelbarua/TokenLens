@@ -116,6 +116,37 @@ Session-cumulative store (164 rows; 0 NULL counters): `tokens_input`, `tokens_ou
 
 **Status: collector GO.**
 
+## Total formulas (verified from source fields — not guessed)
+
+Canonical counters per agent: `input` (net), `output`, `cache_read`,
+`cache_write`, `reasoning`. What TokenLens sums, and the verification behind
+each:
+
+- **hermes: `total = input + output + cache_read + cache_write`** —
+  `reasoning` NOT added (subset of output).
+  Source: `hermes-agent/agent/usage_pricing.py:743-750` (`normalize_usage`)
+  reads reasoning exclusively from **output-side** detail fields:
+  `output_tokens_details.reasoning_tokens` (Responses API),
+  `completion_tokens_details.reasoning_tokens` (Chat Completions),
+  `output_tokens_details.thinking_tokens` (Anthropic) — code comment:
+  "Hidden thinking dominates output spend on reasoning models, so read all
+  three." Data: 0 of 1177 ledger rows have reasoning > output.
+- **zcode: `total = (input − cache_read) + cache_read + cache_write + output`
+  (= gross input + output)** — `reasoning` NOT added (subset of output).
+  Verification: no readable CLI source on disk (compiled binary; the
+  `rollout/model-io-*` logs contain request bodies and were never read), so
+  the verification is the DB identities: `provider_total == input + output`
+  for **10733/10733** cache rows and all **6309** reasoning>0 rows; **0** rows
+  with reasoning > output. Consistent with the OpenAI-compatible usage shape
+  (reasoning lives in `completion_tokens_details`, i.e. inside output).
+- **opencode: `total = input + output + reasoning + cache_read + cache_write`** —
+  `reasoning` IS added (independent counter).
+  Verification: compiled binary (no local source), so the verification is the
+  stored schema + violation rows: `tokens_reasoning` is a separate `session_v2`
+  column; **7** rows have reasoning > input+output, **89** reasoning > output,
+  **11** reasoning > input — a subset relation is arithmetically impossible
+  for those rows, so the five counters are independent and all five are summed.
+
 ## Cross-agent summary
 
 | Agent    | Source (table)            | input        | output      | cache_read | cache_write        | reasoning   | total (what TokenLens sums) |

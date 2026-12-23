@@ -18,27 +18,43 @@ no network, no installs, no dollar costs, no GUI.
 since the last scan. `scan` is safe to rerun anytime; unchanged files are
 skipped by mtime/size fingerprint; `--force` rescans everything.
 
-## Top bar (Argos) — prepared, NOT installed
+## Top bar (Argos) — INSTALLED 2026-12-23 (GNOME Shell 51.1)
 
-`status` is the feed for the top-bar extension. It is **cache-only**: it never
-opens an agent database and never scans (enforced by a unit test that fails if
-`status` touches `ro_open` or any scanner). All totals are computed inside
-SQLite with SUM/GROUP BY — rows are never fetched and looped in Python.
-Full process: ~60 ms wall, ~20 MB peak RSS.
+`status` is the feed: **cache-only** (never opens an agent DB, never scans —
+enforced by a unit test), totals via SQLite SUM/GROUP BY, ~60 ms wall, ~20 MB.
 
-- `--argos` prints the [p-e-w/argos](https://github.com/p-e-w/argos) (GNOME
-  Shell) / BitBar plugin format: button line = today's total (compact, e.g.
-  `299.3M tokens today`), dropdown = per-agent totals with per-model `--`
-  submenus, last-scan time, and — when a source changed since the last scan —
-  a red `STALE` item plus a click-to-run `tokenlens scan` action.
-- `--json` returns the same data plus per-counter breakdowns (input/output/
-  cache_read/cache_write/reasoning per model), per-source states, and
-  `elapsed_ms`.
+Installed pieces (sources of truth kept in `install/`, deployed copies here):
 
-Note: the Hermes DB is live while you chat, so `status` will often report
-STALE right after activity — that is honest (numbers are as of the last
-scan). Keeping the bar fresh requires a periodic scan (timer/cron) — deferred
-until explicitly requested.
+- **Extension**: p-e-w/argos master (declares GNOME 51 support) cloned to
+  `~/argos-src`, symlinked as
+  `~/.local/share/gnome-shell/extensions/argos@pew.worldwidemann.com`, and
+  added to `org.gnome.shell enabled-extensions` (the running shell cannot see
+  a newly symlinked extension on Wayland, so `gnome-extensions enable` failed;
+  the gsettings key is read at login — same end state).
+- **Plugin**: `~/.config/argos/tokenlens.1m+.sh` — runs `status --argos`
+  every 60 s and when the menu opens (verified against Argos's
+  `utilities.js parseFilename`). Cache only — never scans on refresh.
+- **Scan timer**: `~/.config/systemd/user/tokenlens-scan.{service,timer}` —
+  every 3 min, `MemoryMax=128M`, `Nice=10`, absolute paths, user-level only.
+
+Button: compact number only (`299.3M`); amber when stale. Dropdown: today
+total, per-agent lines with per-model `--` submenus, last-scan time,
+`Refresh` (cache-only re-read), and when stale: a red `STALE` item plus a
+click-to-run `tokenlens scan` action.
+
+Note: the Hermes DB is live while you chat, so the button will show amber
+between timer scans — honest (numbers are as of the last scan, ≤3 min old).
+
+### Uninstall
+
+    systemctl --user disable --now tokenlens-scan.timer
+    rm ~/.config/systemd/user/tokenlens-scan.service ~/.config/systemd/user/tokenlens-scan.timer
+    systemctl --user daemon-reload
+    rm ~/.config/argos/tokenlens.1m+.sh
+    rm ~/.local/share/gnome-shell/extensions/argos@pew.worldwidemann.com   # the symlink only
+    rm -rf ~/argos-src
+    # remove from enabled list (after next login, or edit gsettings directly):
+    gnome-extensions disable argos@pew.worldwidemann.com
 
 ## What counts as what (full proof: FINDINGS.md)
 

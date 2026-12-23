@@ -359,9 +359,11 @@ def cmd_status(args):
     if args.argos:
         # Argos (p-e-w/argos) / BitBar plugin format: button line(s) above
         # the first '---' separator, dropdown items below, '--' = submenu.
-        button = f"{_human(summary['total'])} tokens today"
+        # Button text = compact number only ("299.3M"); stale is marked by
+        # color on the button + a red STALE item in the dropdown.
+        button = _human(summary["total"])
         if stale:
-            button += " · stale | color=#e5a50a"
+            button += " | color=#e5a50a"
         print(button)
         print("---")
         print(f"Today: {summary['total']:,} tokens"
@@ -376,6 +378,7 @@ def cmd_status(args):
         print("---")
         print(f"Last scan: {_stamp(last_scan) if last_scan else 'never'}"
               f" ({_age_text(last_scan)})")
+        print("Refresh | refresh=true")
         if stale:
             print("STALE: " + "; ".join(_clean(r) for r in stale_reasons)
                   + " | color=red")

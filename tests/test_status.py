@@ -154,7 +154,8 @@ class TestStatus(TlTest):
         self.assertIn("█", bars[0])      # today is the max day -> filled
         # agents: level-1 agents, level-2 models; zero agents hidden
         self.assertIn("Agents today", lines)
-        self.assertIn("--hermes — 425 · 2 sessions", lines)
+        self.assertTrue(any(l.startswith("--hermes — 425 · 2 sessions")
+                            for l in lines))
         self.assertIn("----m1 — 205 · 2 sessions", lines)
         self.assertIn("----m2 — 220 · 1 session", lines)
         self.assertIn("Agents 7d", lines)
@@ -282,6 +283,53 @@ class TestStatus(TlTest):
         self.assertEqual(h["earliest"], "2020-01-01")
         self.assertEqual(h["latest"], self.today())
         self.assertEqual(h["days"], 2)
+
+
+    def test_agent_lines_carry_real_icons(self):
+        """Agent lines carry the Argos image= attribute; base64 decodes to a
+        real PNG and equals the compiled-in constant (proof status does not
+        read icon files)."""
+        import base64
+        from tl import icons
+        self.seed()
+        lines = self.run_status("--argos").splitlines()
+        agent_line = next(l for l in lines if l.startswith("--hermes —"))
+        self.assertIn("| image='", agent_line)
+        b64 = agent_line.split("| image='")[1].rstrip("'")
+        data = base64.b64decode(b64)
+        self.assertEqual(data[:4], b"\x89PNG")
+        self.assertEqual(b64, icons.AGENT_ICONS["hermes"])
+        # model lines carry no image (logos are agents only)
+        model_line = next(l for l in lines if l.startswith("----"))
+        self.assertNotIn("image=", model_line)
+
+    def test_missing_logo_emoji_fallback(self):
+        """Agent without a logo constant: colored-dot emoji beside the name,
+        on that line only."""
+        self.seed()
+        with mock.patch("tl.cli.AGENT_ICONS", {}):
+            lines = self.run_status("--argos").splitlines()
+        agent_line = next(l for l in lines
+                          if l.startswith("--") and "hermes" in l
+                          and not l.startswith("----"))
+        self.assertTrue(agent_line.startswith("--🔴 hermes"))
+        self.assertNotIn("image=", agent_line)
+
+    def test_status_opens_no_files(self):
+        """status reads the cache DB (C-level sqlite3, bypassing
+        builtins.open) and NOTHING else — icons are compiled-in constants."""
+        import builtins
+        self.seed()
+        real_open = builtins.open
+        opened = []
+
+        def spy(file, *a, **k):
+            opened.append(str(file))
+            return real_open(file, *a, **k)
+
+        with mock.patch("builtins.open", side_effect=spy):
+            self.run_status("--json")
+        self.assertEqual(opened, [], f"status opened: {opened}")
 
 
 if __name__ == "__main__":

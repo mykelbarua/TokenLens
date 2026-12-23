@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 
 from . import discover
 from .cache import Cache
+from .icons import AGENT_EMOJI_FALLBACK, AGENT_ICONS
 from .collectors import (SchemaError, check_schema, scan_hermes,
                          scan_opencode, scan_zcode)
 from .db import file_state
@@ -317,6 +318,20 @@ def _days_note(days):
         f" ({days} day{'s' if days != 1 else ''} of data)"
 
 
+def _agent_prefix(agent):
+    """'--<name>' + Argos image attribute carrying the agent's real logo as
+    a base64 PNG constant (tl/icons.py — generated from logos found on this
+    PC; never read from disk at runtime). Agents without a logo constant
+    get their colored-dot emoji fallback beside the name instead."""
+    b64 = AGENT_ICONS.get(agent)
+    if b64:
+        return f"--{_clean(agent)}", f" | image='{b64}'"
+    emoji = AGENT_EMOJI_FALLBACK.get(agent)
+    if emoji:
+        return f"--{emoji} {_clean(agent)}", ""
+    return f"--{_clean(agent)}", ""
+
+
 def cmd_status(args):
     """Cache-only status for top-bar extensions. Never opens an agent DB,
     never scans. Every total is a SQLite SUM/GROUP BY aggregate — rows are
@@ -393,6 +408,7 @@ def cmd_status(args):
                          for a, n, t, dy in ag30],
             "history": {a: {"earliest": r[1], "latest": r[2], "days": r[3]}
                         for a, r in hist.items()},
+            "icons": {name: name in AGENT_ICONS for name in agent_names},
             "agents": [
                 {"agent": name,
                  "total": today_agents[name][2] if name in today_agents else 0,
@@ -453,7 +469,8 @@ def cmd_status(args):
                                    for r in summary["agents"]):
             if atot <= 0:
                 continue
-            print(f"--{_clean(agent)} — {_human(atot)} · {_sess(nsess)}")
+            prefix, attr = _agent_prefix(agent)
+            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
             for m in models_by_agent.get(agent, []):
                 if m["total"] <= 0:
                     continue
@@ -461,11 +478,16 @@ def cmd_status(args):
                       f" · {_sess(m['sessions'])}")
         print("Agents 7d")
         for agent, nsess, atot, _dy in ag7:
-            print(f"--{_clean(agent)} — {_human(atot)} · {_sess(nsess)}")
+            prefix, attr = _agent_prefix(agent)
+            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
         print("Agents 30d")
         for agent, nsess, atot, dy in ag30:
-            print(f"--{_clean(agent)} — {_human(atot)} · {_sess(nsess)}"
-                  f"{_days_note(dy)}")
+            prefix, attr = _agent_prefix(agent)
+            # NOTE: the attribute must stay LAST — everything after the
+            # first '|' is Argos's attribute region, so the days note has
+            # to precede it or it would be swallowed.
+            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}"
+                  f"{_days_note(dy)}{attr}")
         print("---")
         print(f"Last scan: {_hhmm(last_scan)} ({_age_text(last_scan)})")
         if stale:

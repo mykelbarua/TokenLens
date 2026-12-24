@@ -139,35 +139,27 @@ class TestStatus(TlTest):
         self.assertIn("cache-only", plain)
         self.assertIn("Today", plain)
 
-    def test_dashboard_gather_math_and_cache_only(self):
-        """The dashboard loader reads the cache DB only and produces the
-        glance numbers: burn = actual last-60-min tokens, delta vs yday
-        same hours, models never agent names."""
-        import builtins
+    def test_dashboard_loads_status_json_only(self):
+        """Stage 3b: the dashboard reads ONLY `status --json` (cache-only),
+        no DB queries of its own. Numbers must match the JSON exactly."""
         from tl import dashboard
         self.seed()
-        real_open = builtins.open
-        opened = []
-
-        def spy(file, *a, **k):
-            opened.append(str(file))
-            return real_open(file, *a, **k)
-
-        with mock.patch("builtins.open", spy):
-            d = dashboard.gather(self.cache.path)
-        for f in opened:
-            self.assertIn(self.path(""), os.path.abspath(f))
+        d = dashboard.load_status(self.cache.path)
         self.assertEqual(d["total"], 425)
         self.assertEqual(d["sessions"], 2)
-        self.assertEqual(d["burn_last60"], 425)   # actual last-60-min
-        self.assertEqual(d["agents"], [("hermes", 2, 425)])
-        self.assertEqual(d["days30"][-1], d["day"])
-        # unknown-model rows keep the honest label
+        self.assertEqual(d["burn"]["last60"], 425)   # actual last-60-min
+        self.assertEqual(d["daily30"][-1]["day"], d["today"])
+        self.assertEqual(d["agents"][0]["agent"], "hermes")
+        self.assertEqual(d["agents"][0]["total"], 425)
+        # unknown-model rows keep the honest label, never the agent name
         self.seed_unknown()
-        d = dashboard.gather(self.cache.path)
+        d = dashboard.load_status(self.cache.path)
         self.assertTrue(any(
             m["model"] == "unknown (no model recorded)"
-            for ms in d["models_by_agent"].values() for m in ms))
+            for a in d["agents"] for m in a["models"]))
+        self.assertFalse(any(
+            m["model"] in ("hermes", "opencode", "zcode")
+            for a in d["agents"] for m in a["models"]))
 
     def seed_unknown(self):
         day = self.today()

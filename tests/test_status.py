@@ -47,7 +47,8 @@ class TestStatus(TlTest):
             ("s2", "m1", day): (30, 3, 0, 0, 0, 33, 1),
             ("s9", "m1", "2020-01-01"): (999, 99, 0, 0, 0, 1098, 1),
         }, hours={f"{day}T{time.localtime().tm_hour:02d}": (425, 2),
-                  f"{yday}T{time.localtime().tm_hour:02d}": (1000, 3)})
+                  f"{yday}T{time.localtime().tm_hour:02d}": (1000, 3)},
+            minutes={time.strftime("%Y-%m-%dT%H:%M"): (425, 2)})
         now = time.time()
         self.cache.mark_source("hermes", "/fake/hermes.db", now, 1000, 4,
                                "ok", None)
@@ -583,6 +584,149 @@ class TestStage4(TlTest):
         self.assertEqual(total, 800)
         self.assertTrue(payload["activity"]["hermes"]["active_10m"])
         self.assertGreater(payload["projection_today"], 0)
+
+
+class TestStage3a(TlTest):
+    """Stage 3a data layer: windows/splits/top-model/burn in status --json,
+    all verified against independent SQL on the same cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.path("home")
+        os.makedirs(self.home, exist_ok=True)
+        self._saved = {}
+        for k, v in (("TOKENLENS_CACHE", self.cache.path),
+                     ("TOKENLENS_HOME", self.home)):
+            self._saved[k] = os.environ.get(k)
+            os.environ[k] = v
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def run_status(self, *extra):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["status", *extra])
+        self.assertEqual(rc, 0)
+        return buf.getvalue()
+
+    def _min(self, minutes_ago):
+        return time.strftime("%Y-%m-%dT%H:%M",
+                             time.localtime(time.time() - minutes_ago * 60))
+
+    def seed3(self):
+        """3 agents, today + 10d ago + 40d ago; minutes at 0/59/61 min ago."""
+        today = date.today()
+        d = lambda off: (today - timedelta(days=off)).isoformat()
+        self.cache.replace_usage("hermes", "/fake/h.db", {
+            ("h1", "mA", d(0)): (100, 10, 50, 5, 7, 165, 1),
+            ("h1", "mB", d(0)): (200, 20, 0, 0, 0, 220, 1),
+            ("h2", "(unknown)", d(0)): (10, 1, 0, 0, 0, 11, 1),
+            ("h3", "mA", d(10)): (1000, 100, 500, 50, 0, 1650, 1),
+            ("h4", "mA", d(40)): (9999, 0, 0, 0, 0, 9999, 1),
+        }, minutes={self._min(0): (165, 1), self._min(59): (220, 1),
+                    self._min(61): (9999, 1)})
+        self.cache.replace_usage("opencode", "/fake/o.db", {
+            ("o1", "mA", d(0)): (50, 5, 10, 1, 2, 68, 1),
+            ("o1", "mA", d(10)): (100, 10, 0, 0, 0, 110, 1),
+        }, minutes={self._min(0): (68, 1)})
+        self.cache.replace_usage("zcode", "/fake/z.db", {
+            ("z1", "mC", d(0)): (30, 3, 0, 0, 0, 33, 1),
+        }, minutes={self._min(59): (33, 1)})
+        self.cache.mark_source("hermes", "/fake/h.db", time.time(), 1, 1,
+                               "ok", None)
+
+    def test_windows_agents_splits_vs_sql(self):
+        self.seed3()
+        today = date.today()
+        d = lambda off: (today - timedelta(days=off)).isoformat()
+        p = json.loads(self.run_status("--json"))
+        # windows vs direct SQL
+        for key, start, end in (("today", d(0), d(0)), ("days7", d(6), d(0)),
+                                ("days30", d(29), d(0))):
+            exp = self.cache.con.execute(
+                "SELECT COALESCE(SUM(total),0) FROM usage"
+                " WHERE day>=? AND day<=?", (start, end)).fetchone()[0]
+            self.assertEqual(p["windows"][key]["total"], exp, key)
+        self.assertEqual(p["windows"]["today"]["total"], 165 + 220 + 11 + 68 + 33)
+        self.assertEqual(p["windows"]["days7"]["total"], p["windows"]["today"]["total"])
+        self.assertEqual(p["windows"]["days30"]["total"],
+                         p["windows"]["today"]["total"] + 1650 + 110)
+        # per-agent for each window
+        self.assertEqual({a["agent"]: a["total"] for a in p["agents"]},
+                         {"hermes": 396, "opencode": 68, "zcode": 33})
+        self.assertEqual({a["agent"]: a["total"] for a in p["agents30"]},
+                         {"hermes": 2046, "opencode": 178, "zcode": 33})
+        # splits vs direct SQL (cache = cache_read + cache_write)
+        for key, start, end in (("today", d(0), d(0)), ("30d", d(29), d(0))):
+            row = self.cache.con.execute(
+                "SELECT SUM(input), SUM(output), SUM(cache_read),"
+                " SUM(cache_write), SUM(reasoning), SUM(total) FROM usage"
+                " WHERE day>=? AND day<=?", (start, end)).fetchone()
+            s = p["split"][key]
+            self.assertEqual((s["input"], s["output"], s["cache_read"],
+                              s["cache_write"], s["reasoning"], s["total"]),
+                             tuple(row), key)
+            self.assertEqual(s["cache"], s["cache_read"] + s["cache_write"])
+        self.assertEqual(p["split"]["today"]["total"], p["total"])
+        self.assertEqual(p["split"]["30d"]["total"], p["windows"]["days30"]["total"])
+
+    def test_daily30_order_and_sum(self):
+        self.seed3()
+        p = json.loads(self.run_status("--json"))
+        today = date.today()
+        self.assertEqual(len(p["daily30"]), 30)
+        self.assertEqual(p["daily30"][0]["day"],
+                         (today - timedelta(days=29)).isoformat())
+        self.assertEqual(p["daily30"][-1]["day"], today.isoformat())
+        days = [r["day"] for r in p["daily30"]]
+        self.assertEqual(days, sorted(days))  # oldest first, today last
+        self.assertEqual(sum(r["total"] for r in p["daily30"]),
+                         p["windows"]["days30"]["total"])
+        self.assertEqual(len(p["daily7"]), 7)
+        self.assertEqual(p["daily7"][-1]["day"], today.isoformat())
+
+    def test_top_model_agent_and_share(self):
+        self.seed3()
+        p = json.loads(self.run_status("--json"))
+        tm = p["records"]["top_model_today"]
+        # grouped by (agent, model) the winner is hermes/mB (220), never
+        # bare "hermes" — and not merged across agents.
+        self.assertEqual((tm["agent"], tm["model"], tm["total"]),
+                         ("hermes", "mB", 220))
+        self.assertEqual(tm["share_pct"],
+                         round(220 / p["total"] * 100, 1))
+        self.assertEqual(p["records"]["record_day"],
+                         {"day": (date.today() - timedelta(days=40)).isoformat(),
+                          "total": 9999})
+        # "(unknown)" is labelled in JSON model lists; agent names never
+        # appear as a model value anywhere in the payload.
+        for a in p["agents"]:
+            for m in a["models"]:
+                self.assertNotIn(m["model"], ("hermes", "opencode", "zcode"))
+                self.assertNotEqual(m["model"], "(unknown)")
+        self.assertTrue(any(m["model"] == "unknown (no model recorded)"
+                            for a in p["agents"] for m in a["models"]))
+
+    def test_burn_actual_last_60_minutes(self):
+        self.seed3()
+        p = json.loads(self.run_status("--json"))
+        # minutes 0 and 59 included (hermes 165+220, opencode 68, zcode 33);
+        # the 61-minute-old 9999 bucket is excluded. No extrapolation.
+        self.assertEqual(p["burn"]["last60"], 165 + 220 + 68 + 33)
+        self.assertEqual(p["burn"]["basis"], "minute_buckets")
+        start, end = p["burn"]["window"].split("..")
+        exp = self.cache.con.execute(
+            "SELECT COALESCE(SUM(total),0) FROM usage_minute"
+            " WHERE minute>=? AND minute<=?", (start, end)).fetchone()[0]
+        self.assertEqual(p["burn"]["last60"], exp)
+        self.assertTrue(p["last_scan"])
+        self.assertFalse(p["stale"])
 
 
 if __name__ == "__main__":

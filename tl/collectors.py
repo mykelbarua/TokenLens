@@ -71,6 +71,16 @@ def hour_of(epoch, ms=False):
     return time.strftime("%Y-%m-%dT%H", time.localtime(ts))
 
 
+def minute_of(epoch, ms=False):
+    """Local minute bucket 'YYYY-MM-DDTHH:MM' for an epoch (seconds or
+    millis). Same clock as hour_of — the actual last-60-minutes burn is a
+    SUM over these buckets, never an extrapolation."""
+    if epoch is None:
+        return time.strftime("%Y-%m-%dT%H:%M", time.localtime())
+    ts = float(epoch) / 1000.0 if ms else float(epoch)
+    return time.strftime("%Y-%m-%dT%H:%M", time.localtime(ts))
+
+
 def _ints(values):
     return [0 if v is None else int(v) for v in values]
 
@@ -169,6 +179,7 @@ def scan_hermes(cache, path, progress=None):
             f" FROM {HERMES_TABLE}")
         agg = {}
         hours = {}
+        minutes = {}
         last_ts = None
         last_report = 0
         while True:
@@ -199,6 +210,9 @@ def scan_hermes(cache, path, progress=None):
                     ht = hours.setdefault(h, [0, 0])
                     ht[0] += row_total
                     ht[1] += 1
+                    mt = minutes.setdefault(minute_of(seen), [0, 0])
+                    mt[0] += row_total
+                    mt[1] += 1
                     ts = float(seen)
                     if last_ts is None or ts > last_ts:
                         last_ts = ts
@@ -209,7 +223,8 @@ def scan_hermes(cache, path, progress=None):
         for key, (i, o, cr, cw, r, ev) in agg.items():
             total = i + o + cr + cw  # reasoning NOT added: subset of output
             out[key] = (i, o, cr, cw, r, total, ev)
-        cache.replace_usage("hermes", path, out, hours=hours, last_ts=last_ts)
+        cache.replace_usage("hermes", path, out, hours=hours, last_ts=last_ts,
+                            minutes=minutes)
         return stats
     finally:
         con.close()
@@ -232,6 +247,7 @@ def scan_zcode(cache, path, progress=None):
             f" FROM {ZCODE_TABLE}")
         agg = {}
         hours = {}
+        minutes = {}
         last_ts = None
         last_report = 0
         while True:
@@ -266,6 +282,9 @@ def scan_zcode(cache, path, progress=None):
                     ht = hours.setdefault(h, [0, 0])
                     ht[0] += row_total
                     ht[1] += 1
+                    mt = minutes.setdefault(minute_of(started, ms=True), [0, 0])
+                    mt[0] += row_total
+                    mt[1] += 1
                     ts = float(started) / 1000.0
                     if last_ts is None or ts > last_ts:
                         last_ts = ts
@@ -276,7 +295,8 @@ def scan_zcode(cache, path, progress=None):
         for key, (i, o, cr, cw, r, ev) in agg.items():
             total = i + cr + cw + o  # = gross input + output
             out[key] = (i, o, cr, cw, r, total, ev)
-        cache.replace_usage("zcode", path, out, hours=hours, last_ts=last_ts)
+        cache.replace_usage("zcode", path, out, hours=hours, last_ts=last_ts,
+                            minutes=minutes)
         return stats
     finally:
         con.close()
@@ -338,6 +358,9 @@ def scan_opencode(cache, path, progress=None):
                     cache.add_usage_delta(
                         "opencode", path, (sid, model, day), deltas,
                         hour=day_hour,
+                        minute=minute_of(
+                            updated if prev is not None else created,
+                            ms=True),
                         ts=(float(updated) / 1000.0 if updated is not None
                             else now))
                 cache.set_seen("opencode", path, sid, model, counters, now)

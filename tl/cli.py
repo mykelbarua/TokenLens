@@ -494,9 +494,9 @@ def cmd_status(args):
     models_by_agent = {}
     for agent, model, nsess, i, o, cr, cw, r, tot in summary["models"]:
         models_by_agent.setdefault(agent, []).append(
-            {"model": model, "sessions": nsess, "input": i, "output": o,
-             "cache_read": cr, "cache_write": cw, "reasoning": r,
-             "total": tot})
+            {"model": _model_label(model), "sessions": nsess, "input": i,
+             "output": o, "cache_read": cr, "cache_write": cw,
+             "reasoning": r, "total": tot})
 
     # --- feature pack (every number from cache SQL) ------------------------
     lt = time.localtime()
@@ -508,8 +508,21 @@ def cmd_status(args):
     prev_rows = cache.hour_totals(prev_key, prev_key)
     cur_hour_total = hours_today.get(f"{day}T{cur_h:02d}", 0)
     prev_hour_total = prev_rows[0][1] if prev_rows else 0
-    rate_h, last60, proj = burn_and_projection(
+    rate_h, _last60_est, proj = burn_and_projection(
         cur_hour_total, prev_hour_total, elapsed_min, summary["total"])
+    # Burn = ACTUAL tokens in the last 60 minutes: SUM over the 60 minute
+    # buckets ending at the current minute. No extrapolation, no proration
+    # of the previous hour (that estimate only feeds projection_today).
+    now_min = time.localtime()
+    burn_end = time.strftime("%Y-%m-%dT%H:%M", now_min)
+    burn_start = time.strftime("%Y-%m-%dT%H:%M",
+                               time.localtime(time.time() - 59 * 60))
+    last60 = cache.minute_total(burn_start, burn_end)
+    split_today = cache.window_counters(day, day)
+    split_30 = cache.window_counters(start30, day)
+    top_model_today_agent = cache.top_model_agent(day, day)
+    top_model_7_agent = cache.top_model_agent(start7, day)
+    top_model_30_agent = cache.top_model_agent(start30, day)
     activity = cache.agent_activity()
     counters_today = cache.agent_window_counters(day, day)
     counters7 = cache.agent_window_counters(start7, day)
@@ -581,8 +594,10 @@ def cmd_status(args):
             "history": {a: {"earliest": r[1], "latest": r[2], "days": r[3]}
                         for a, r in hist.items()},
             "icons": {name: name in AGENT_ICONS for name in agent_names},
-            "burn": {"cur_hour": cur_hour_total, "prev_hour": prev_hour_total,
-                     "rate_per_h": round(rate_h), "last60": round(last60)},
+            "burn": {"last60": last60, "basis": "minute_buckets",
+                     "window": f"{burn_start}..{burn_end}",
+                     "cur_hour": cur_hour_total, "prev_hour": prev_hour_total,
+                     "rate_per_h": round(rate_h)},
             "projection_today": round(proj),
             "hourly_today": [{"hour": f"{h:02d}:00",
                               "total": hours_today.get(f"{day}T{h:02d}", 0)}
@@ -602,17 +617,33 @@ def cmd_status(args):
                 "week_pct": round(w_pct, 1) if w_pct is not None else None,
                 "biggest_session_today": {
                     "agent": biggest[0], "session_id": biggest[1],
-                    "model": biggest[2], "total": biggest[3]}
+                    "model": _model_label(biggest[2]), "total": biggest[3]}
                 if biggest else None,
-                "top_model_today": ({"model": top_model_today[0][0],
-                                     "total": top_model_today[0][2]}
-                                    if top_model_today else None),
-                "top_model_7d": ({"model": top_model_7[0][0],
-                                  "total": top_model_7[0][2]}
-                                 if top_model_7 else None),
-                "top_model_30d": ({"model": top_model_30[0][0],
-                                   "total": top_model_30[0][2]}
-                                  if top_model_30 else None),
+                "top_model_today": (
+                    {"agent": top_model_today_agent[0],
+                     "model": _model_label(top_model_today_agent[1]),
+                     "sessions": top_model_today_agent[2],
+                     "total": top_model_today_agent[3],
+                     "share_pct": (round(top_model_today_agent[3]
+                                         / summary["total"] * 100, 1)
+                                   if summary["total"] else 0.0)}
+                    if top_model_today_agent else None),
+                "top_model_7d": (
+                    {"agent": top_model_7_agent[0],
+                     "model": _model_label(top_model_7_agent[1]),
+                     "sessions": top_model_7_agent[2],
+                     "total": top_model_7_agent[3],
+                     "share_pct": (round(top_model_7_agent[3] / w_7[0] * 100, 1)
+                                   if w_7[0] else 0.0)}
+                    if top_model_7_agent else None),
+                "top_model_30d": (
+                    {"agent": top_model_30_agent[0],
+                     "model": _model_label(top_model_30_agent[1]),
+                     "sessions": top_model_30_agent[2],
+                     "total": top_model_30_agent[3],
+                     "share_pct": (round(top_model_30_agent[3] / w_30[0] * 100, 1)
+                                   if w_30[0] else 0.0)}
+                    if top_model_30_agent else None),
                 "milestones": {
                     "today_next": m_today,
                     "today_pct": round(m_today_pct, 1),
@@ -621,6 +652,19 @@ def cmd_status(args):
                     "month_pct": round(m_month_pct, 1)},
                 "providers30_guess": [{"provider": p, "total": t}
                                       for p, t in prov30]},
+            "split": {
+                "today": {"input": split_today[0], "output": split_today[1],
+                          "cache_read": split_today[2],
+                          "cache_write": split_today[3],
+                          "cache": split_today[2] + split_today[3],
+                          "reasoning": split_today[4],
+                          "total": split_today[5]},
+                "30d": {"input": split_30[0], "output": split_30[1],
+                        "cache_read": split_30[2],
+                        "cache_write": split_30[3],
+                        "cache": split_30[2] + split_30[3],
+                        "reasoning": split_30[4], "total": split_30[5]},
+            },
             "breakdown": {
                 "today": [{"agent": a, "input": i, "output": o,
                            "cache_read": cr, "cache_write": cw,

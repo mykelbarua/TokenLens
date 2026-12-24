@@ -26,6 +26,18 @@ class TestCache(TlTest):
             "SELECT DISTINCT agent FROM usage").fetchall()}
         self.assertEqual(agents, {"zcode"})
 
+    def test_add_usage_delta_accumulates_minutes(self):
+        self.cache.add_usage_delta("opencode", "/x", ("s", "m", "2026-01-01"),
+                                   (10, 5, 0, 0, 0), minute="2026-01-01T10:00")
+        self.cache.add_usage_delta("opencode", "/x", ("s", "m", "2026-01-01"),
+                                   (2, 3, 1, 1, 1), minute="2026-01-01T10:00")
+        self.assertEqual(
+            self.cache.minute_total("2026-01-01T10:00", "2026-01-01T10:00"),
+            15 + 8)
+        self.assertEqual(
+            self.cache.minute_total("2026-01-01T09:59", "2026-01-01T09:59"),
+            0)
+
     def test_source_state_roundtrip(self):
         self.assertIsNone(self.cache.source_state("hermes", "/x"))
         self.cache.mark_source("hermes", "/x", 1.0, 22, 7, "ok", None)

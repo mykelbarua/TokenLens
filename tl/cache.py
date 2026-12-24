@@ -56,6 +56,13 @@ class Cache:
                 total INTEGER NOT NULL, events INTEGER NOT NULL,
                 PRIMARY KEY(agent, source, hour));
             CREATE INDEX IF NOT EXISTS usage_hour_hour ON usage_hour(hour);
+            CREATE TABLE IF NOT EXISTS usage_minute(
+                agent TEXT NOT NULL, source TEXT NOT NULL,
+                minute TEXT NOT NULL,
+                total INTEGER NOT NULL, events INTEGER NOT NULL,
+                PRIMARY KEY(agent, source, minute));
+            CREATE INDEX IF NOT EXISTS usage_minute_minute
+                ON usage_minute(minute);
             CREATE TABLE IF NOT EXISTS activity(
                 agent TEXT PRIMARY KEY, last_ts REAL NOT NULL);
         """)
@@ -86,11 +93,14 @@ class Cache:
         self.con.commit()
 
     # --- usage rollup -------------------------------------------------------
-    def replace_usage(self, agent, path, agg, hours=None, last_ts=None):
+    def replace_usage(self, agent, path, agg, hours=None, last_ts=None,
+                      minutes=None):
         """Atomically replace all usage rows for one source.
 
         agg: {(session_id, model, day): (i, o, cr, cw, r, total, events)}
         hours: {hour_bucket: (total, events)} — same accounting as usage.
+        minutes: {minute_bucket 'YYYY-MM-DDTHH:MM': (total, events)} — same
+        accounting, finer grain for the actual last-60-minutes burn.
         last_ts: newest source timestamp seen (epoch seconds) for the
         activity dot. Used by the stateless agents (hermes ledger, zcode
         per-request rows): a full re-aggregation per scan keeps past days
@@ -111,6 +121,13 @@ class Cache:
                 "INSERT INTO usage_hour(agent, source, hour, total, events)"
                 " VALUES(?,?,?,?,?)",
                 [(agent, path, h, t, e) for h, (t, e) in hours.items()])
+        cur.execute("DELETE FROM usage_minute WHERE agent=? AND source=?",
+                    (agent, path))
+        if minutes:
+            cur.executemany(
+                "INSERT INTO usage_minute(agent, source, minute, total, events)"
+                " VALUES(?,?,?,?,?)",
+                [(agent, path, m, t, e) for m, (t, e) in minutes.items()])
         if last_ts:
             self._touch_activity(agent, last_ts)
         self.con.commit()
@@ -121,11 +138,13 @@ class Cache:
             " ON CONFLICT(agent) DO UPDATE SET last_ts=excluded.last_ts"
             " WHERE excluded.last_ts > activity.last_ts", (agent, last_ts))
 
-    def add_usage_delta(self, agent, path, key, deltas, hour=None, ts=None):
+    def add_usage_delta(self, agent, path, key, deltas, hour=None, ts=None,
+                        minute=None):
         """Accumulate one delta into the rollup (opencode incremental mode).
 
         key: (session_id, model, day); deltas: (i, o, cr, cw, r).
-        hour: hour bucket for this delta; ts: its epoch seconds.
+        hour: hour bucket for this delta; minute: minute bucket for the
+        actual last-60-minutes burn; ts: its epoch seconds.
         total = sum of all five (opencode counters are independent).
         """
         sid, model, day = key
@@ -149,6 +168,13 @@ class Cache:
                 " ON CONFLICT(agent, source, hour) DO UPDATE SET"
                 " total=total+excluded.total, events=events+1",
                 (agent, path, hour, total))
+        if minute is not None and total:
+            self.con.execute(
+                "INSERT INTO usage_minute(agent, source, minute, total, events)"
+                " VALUES(?,?,?,?,1)"
+                " ON CONFLICT(agent, source, minute) DO UPDATE SET"
+                " total=total+excluded.total, events=events+1",
+                (agent, path, minute, total))
         if ts is not None:
             self._touch_activity(agent, ts)
 
@@ -260,6 +286,37 @@ class Cache:
             "SELECT hour, SUM(total) FROM usage_hour"
             " WHERE hour >= ? AND hour <= ? GROUP BY hour ORDER BY hour",
             (start_hour, end_hour)).fetchall()
+
+    def minute_total(self, start_minute, end_minute):
+        """SUM(total) over minute buckets in an inclusive range — the
+        actual (non-extrapolated) burn for a 60-minute window. Buckets are
+        'YYYY-MM-DDTHH:MM' local time; the caller picks exactly 60 buckets
+        ending at the current minute."""
+        return self.con.execute(
+            "SELECT COALESCE(SUM(total), 0) FROM usage_minute"
+            " WHERE minute >= ? AND minute <= ?",
+            (start_minute, end_minute)).fetchone()[0]
+
+    def window_counters(self, start_day, end_day):
+        """(input, output, cache_read, cache_write, reasoning, total) summed
+        over ALL agents for an inclusive day range — the aggregated
+        input/cache/output split (cache = cache_read + cache_write)."""
+        return self.con.execute(
+            "SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0),"
+            " COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),"
+            " COALESCE(SUM(reasoning),0), COALESCE(SUM(total),0)"
+            " FROM usage WHERE day >= ? AND day <= ?",
+            (start_day, end_day)).fetchone()
+
+    def top_model_agent(self, start_day, end_day):
+        """(agent, model, sessions, total) — top (agent, model) pair in a
+        window, grouped by BOTH so a model name can never be confused with
+        an agent name. None when the window is empty."""
+        return self.con.execute(
+            "SELECT agent, model, COUNT(DISTINCT session_id), SUM(total)"
+            " FROM usage WHERE day >= ? AND day <= ?"
+            " GROUP BY agent, model ORDER BY SUM(total) DESC LIMIT 1",
+            (start_day, end_day)).fetchone()
 
     def best_hour(self):
         """(hour, total) — best hour ever recorded, or None."""

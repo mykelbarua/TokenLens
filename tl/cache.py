@@ -1,22 +1,42 @@
 """Our writable cache: source registry, usage rollups, delta state.
 
-This is the ONLY file TokenLens writes. Agent DBs stay read-only.
+Collectors write only to this cache. Agent databases stay read-only.
 Canonical counter order everywhere: (input, output, cache_read, cache_write,
 reasoning).
 """
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
+from .db import readonly_uri
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "3"
 
 
 class Cache:
-    def __init__(self, path):
+    def __init__(self, path, *, readonly=False):
+        self.path = path
+        self._batch = False
+        if readonly and os.path.isfile(path) and os.path.getsize(path):
+            # A report reads one consistent snapshot even during a scan. It
+            # must not take a write lock just to check the schema version.
+            self.con = sqlite3.connect(readonly_uri(path), uri=True, timeout=5.0)
+            self.con.execute('BEGIN')
+            return
+        if readonly:
+            path = ':memory:'  # no cache yet, report honest zeroes
         d = os.path.dirname(path)
         if d:
-            os.makedirs(d, exist_ok=True)
-        self.path = path
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        if path != ':memory:':
+            # The cache contains local file paths and session IDs. Create it
+            # privately, even with a permissive user umask.
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
         self.con = sqlite3.connect(path, timeout=5.0)
         self.con.execute("PRAGMA journal_mode = WAL")
         self.con.execute("PRAGMA synchronous = NORMAL")
@@ -65,17 +85,48 @@ class Cache:
                 ON usage_minute(minute);
             CREATE TABLE IF NOT EXISTS activity(
                 agent TEXT PRIMARY KEY, last_ts REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS codex_files(
+                root TEXT NOT NULL, path TEXT NOT NULL, session_id TEXT NOT NULL,
+                mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
+                last_ts REAL, events INTEGER NOT NULL, checkpoint TEXT,
+                PRIMARY KEY(root, path));
         """)
-        self.con.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-            (SCHEMA_VERSION,))
+        # Serialize upgrades with a simultaneous manual or scheduled scan.
+        self.con.execute('BEGIN IMMEDIATE')
+        version = self.con.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if version == ('1',):
+            # Recompute incorrect ZCode time buckets and backfill OpenCode on
+            # the next scan, retaining every cumulative session baseline.
+            self.con.execute("UPDATE sources SET mtime=NULL WHERE agent IN ('zcode','opencode')")
+        if version == ('2',):
+            # Keep existing rollups. Each active file gets a checkpoint on
+            # its first subsequent change, without rescanning old sessions.
+            if 'checkpoint' not in {r[1] for r in self.con.execute('PRAGMA table_info(codex_files)')}:
+                self.con.execute('ALTER TABLE codex_files ADD COLUMN checkpoint TEXT')
+        if not version or version in (('1',), ('2',)):
+            self.con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                (SCHEMA_VERSION,))
         self.con.commit()
 
     def close(self):
         self.con.close()
 
     def commit(self):
-        self.con.commit()
+        if not self._batch:
+            self.con.commit()
+
+    @contextmanager
+    def source_transaction(self):
+        """Publish a source's rollups, delta state and fingerprint together."""
+        with self.con:
+            self.con.execute('BEGIN IMMEDIATE')
+            self._batch = True
+            try:
+                yield
+            finally:
+                self._batch = False
 
     # --- source registry ---------------------------------------------------
     def source_state(self, agent, path):
@@ -84,13 +135,17 @@ class Cache:
             "SELECT mtime, size, scanned_at, rows_seen, status, error"
             " FROM sources WHERE agent=? AND path=?", (agent, path)).fetchone()
 
+    def unavailable(self, discovered):
+        """Registered sources absent from this scan. Never reopen a stored path."""
+        return sorted(set(self.con.execute('SELECT agent, path FROM sources')).difference(discovered))
+
     def mark_source(self, agent, path, mtime, size, rows_seen,
                     status="ok", error=None):
         self.con.execute(
             "INSERT OR REPLACE INTO sources(agent, path, mtime, size, scanned_at,"
             " rows_seen, status, error) VALUES(?,?,?,?,?,?,?,?)",
             (agent, path, mtime, size, time.time(), rows_seen, status, error))
-        self.con.commit()
+        self.commit()
 
     # --- usage rollup -------------------------------------------------------
     def replace_usage(self, agent, path, agg, hours=None, last_ts=None,
@@ -106,31 +161,35 @@ class Cache:
         per-request rows): a full re-aggregation per scan keeps past days
         stable and idempotent.
         """
-        cur = self.con.cursor()
-        cur.execute("DELETE FROM usage WHERE agent=? AND source=?", (agent, path))
-        cur.executemany(
-            "INSERT INTO usage(agent, source, session_id, model, day, input,"
-            " output, cache_read, cache_write, reasoning, total, events)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(agent, path, sid, model, d, *vals)
-             for (sid, model, d), vals in agg.items()])
-        cur.execute("DELETE FROM usage_hour WHERE agent=? AND source=?",
-                    (agent, path))
-        if hours:
-            cur.executemany(
-                "INSERT INTO usage_hour(agent, source, hour, total, events)"
-                " VALUES(?,?,?,?,?)",
-                [(agent, path, h, t, e) for h, (t, e) in hours.items()])
-        cur.execute("DELETE FROM usage_minute WHERE agent=? AND source=?",
-                    (agent, path))
-        if minutes:
-            cur.executemany(
-                "INSERT INTO usage_minute(agent, source, minute, total, events)"
-                " VALUES(?,?,?,?,?)",
-                [(agent, path, m, t, e) for m, (t, e) in minutes.items()])
+        for table in ('usage', 'usage_hour', 'usage_minute'):
+            self.con.execute(f'DELETE FROM {table} WHERE agent=? AND source=?', (agent, path))
+        self.append_usage(agent, path, agg, hours, minutes)
         if last_ts:
             self._touch_activity(agent, last_ts)
-        self.con.commit()
+        self.commit()
+
+    def append_usage(self, agent, path, agg, hours, minutes):
+        """Add a batch of new events inside the caller's source transaction."""
+        self.con.executemany(
+            "INSERT INTO usage(agent, source, session_id, model, day, input,"
+            " output, cache_read, cache_write, reasoning, total, events)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(agent, source, session_id, model, day) DO UPDATE SET"
+            " input=input+excluded.input, output=output+excluded.output,"
+            " cache_read=cache_read+excluded.cache_read,"
+            " cache_write=cache_write+excluded.cache_write,"
+            " reasoning=reasoning+excluded.reasoning,"
+            " total=total+excluded.total, events=events+excluded.events",
+            ((agent, path, sid, model, day, *values)
+             for (sid, model, day), values in agg.items()))
+        for unit, pairs in (('hour', hours), ('minute', minutes)):
+            if pairs:
+                self.con.executemany(
+                    f"INSERT INTO usage_{unit}(agent,source,{unit},total,events)"
+                    " VALUES(?,?,?,?,?)"
+                    f" ON CONFLICT(agent,source,{unit}) DO UPDATE SET"
+                    " total=total+excluded.total,events=events+excluded.events",
+                    ((agent, path, key, *values) for key, values in pairs.items()))
 
     def _touch_activity(self, agent, last_ts):
         self.con.execute(
@@ -161,6 +220,10 @@ class Cache:
             " reasoning=reasoning+excluded.reasoning,"
             " total=total+excluded.total, events=events+1",
             (agent, path, sid, model, day, i, o, cr, cw, r, total))
+        self.add_buckets(agent, path, hour, minute, total, ts)
+
+    def add_buckets(self, agent, path, hour, minute, total, ts):
+        """Record one event's time breakdown without modifying daily totals."""
         if hour is not None and total:
             self.con.execute(
                 "INSERT INTO usage_hour(agent, source, hour, total, events)"
@@ -205,16 +268,16 @@ class Cache:
             (day,)).fetchone()[0]
         sessions = self.con.execute(
             "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM usage"
-            " WHERE day=?)", (day,)).fetchone()[0]
+            " WHERE day=? AND total>0)", (day,)).fetchone()[0]
         agents = self.con.execute(
             "SELECT agent, COUNT(DISTINCT session_id), SUM(total)"
-            " FROM usage WHERE day=? GROUP BY agent ORDER BY SUM(total) DESC",
+            " FROM usage WHERE day=? AND total>0 GROUP BY agent ORDER BY SUM(total) DESC",
             (day,)).fetchall()
         models = self.con.execute(
             "SELECT agent, model, COUNT(DISTINCT session_id), SUM(input),"
             " SUM(output), SUM(cache_read), SUM(cache_write), SUM(reasoning),"
             " SUM(total)"
-            " FROM usage WHERE day=? GROUP BY agent, model"
+            " FROM usage WHERE day=? AND total>0 GROUP BY agent, model"
             " ORDER BY agent, SUM(total) DESC", (day,)).fetchall()
         return {"total": total, "sessions": sessions,
                 "agents": agents, "models": models}
@@ -229,7 +292,7 @@ class Cache:
         """(agent, min_day, max_day, distinct_days, rows) per agent."""
         return self.con.execute(
             "SELECT agent, MIN(day), MAX(day), COUNT(DISTINCT day), COUNT(*)"
-            " FROM usage GROUP BY agent ORDER BY agent").fetchall()
+            " FROM usage WHERE total>0 GROUP BY agent ORDER BY agent").fetchall()
 
     def window_totals(self, start_day, end_day):
         """(total, sessions) for an inclusive day range."""
@@ -238,7 +301,7 @@ class Cache:
             " WHERE day >= ? AND day <= ?", (start_day, end_day)).fetchone()[0]
         sessions = self.con.execute(
             "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM usage"
-            " WHERE day >= ? AND day <= ?)", (start_day, end_day)).fetchone()[0]
+            " WHERE day >= ? AND day <= ? AND total>0)", (start_day, end_day)).fetchone()[0]
         return total, sessions
 
     def daily_totals(self, start_day, end_day):
@@ -252,17 +315,26 @@ class Cache:
         return self.con.execute(
             "SELECT agent, COUNT(DISTINCT session_id), SUM(total),"
             " COUNT(DISTINCT day)"
-            " FROM usage WHERE day >= ? AND day <= ? GROUP BY agent"
+            " FROM usage WHERE day >= ? AND day <= ? AND total>0 GROUP BY agent"
             " ORDER BY SUM(total) DESC", (start_day, end_day)).fetchall()
 
-    def top_sessions(self, limit):
-        return self.con.execute(
-            "SELECT agent, session_id, model, MIN(day), MAX(day),"
-            " SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),"
-            " SUM(reasoning), SUM(total)"
-            " FROM usage GROUP BY agent, session_id, model"
-            " ORDER BY SUM(total) DESC, MAX(day) DESC LIMIT ?",
-            (limit,)).fetchall()
+    def top_sessions(self, limit, start_day='0001-01-01', end_day='9999-12-31'):
+        """Rank whole sessions. Label each with its highest-usage model."""
+        return self.con.execute('''
+            WITH models AS (
+                SELECT agent, session_id, model, MIN(day) AS first, MAX(day) AS last,
+                       SUM(input) AS i, SUM(output) AS o, SUM(cache_read) AS cr,
+                       SUM(cache_write) AS cw, SUM(reasoning) AS r, SUM(total) AS amount,
+                       ROW_NUMBER() OVER (PARTITION BY agent, session_id
+                                          ORDER BY SUM(total) DESC, model) AS pos
+                FROM usage WHERE day BETWEEN ? AND ? AND total > 0
+                GROUP BY agent, session_id, model
+            )
+            SELECT agent, session_id, MAX(CASE WHEN pos=1 THEN model END),
+                   MIN(first), MAX(last), SUM(i), SUM(o), SUM(cr), SUM(cw), SUM(r), SUM(amount)
+            FROM models GROUP BY agent, session_id
+            ORDER BY SUM(amount) DESC, MAX(last) DESC, agent, session_id LIMIT ?
+        ''', (start_day, end_day, limit)).fetchall()
 
     def session_usage(self, agent, session_id):
         """All usage rows for one session (proof support)."""
@@ -314,7 +386,7 @@ class Cache:
         an agent name. None when the window is empty."""
         return self.con.execute(
             "SELECT agent, model, COUNT(DISTINCT session_id), SUM(total)"
-            " FROM usage WHERE day >= ? AND day <= ?"
+            " FROM usage WHERE day >= ? AND day <= ? AND total>0"
             " GROUP BY agent, model ORDER BY SUM(total) DESC LIMIT 1",
             (start_day, end_day)).fetchone()
 
@@ -337,24 +409,23 @@ class Cache:
         return self.con.execute(
             "SELECT agent, SUM(input), SUM(output), SUM(cache_read),"
             " SUM(cache_write), SUM(reasoning), SUM(total) FROM usage"
-            " WHERE day >= ? AND day <= ? GROUP BY agent"
+            " WHERE day >= ? AND day <= ? AND total>0 GROUP BY agent"
             " ORDER BY SUM(total) DESC", (start_day, end_day)).fetchall()
 
     def top_models(self, start_day, end_day, limit=1):
         """[(model, sessions, total)] ordered by total DESC."""
         return self.con.execute(
-            "SELECT model, COUNT(DISTINCT session_id), SUM(total) FROM usage"
-            " WHERE day >= ? AND day <= ? GROUP BY model"
-            " ORDER BY SUM(total) DESC LIMIT ?",
+            "SELECT model, COUNT(*), SUM(amount) FROM ("
+            " SELECT model, SUM(total) AS amount FROM usage"
+            " WHERE day BETWEEN ? AND ? AND total>0 GROUP BY agent,session_id,model)"
+            " GROUP BY model ORDER BY SUM(amount) DESC, model LIMIT ?",
             (start_day, end_day, limit)).fetchall()
 
     def biggest_session(self, start_day, end_day):
         """(agent, session_id, model, total) — biggest single session in the
         window, or None. Duration unavailable in cache (honest omission)."""
-        return self.con.execute(
-            "SELECT agent, session_id, model, SUM(total) FROM usage"
-            " WHERE day >= ? AND day <= ? GROUP BY agent, session_id"
-            " ORDER BY SUM(total) DESC LIMIT 1", (start_day, end_day)).fetchone()
+        rows = self.top_sessions(1, start_day, end_day)
+        return (*rows[0][:3], rows[0][-1]) if rows else None
 
     def record_day(self):
         """(day, total) — biggest day over ALL cached history, or None."""

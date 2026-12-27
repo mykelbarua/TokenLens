@@ -1,3 +1,3 @@
-"""TokenLens: lean, trusted local token accounting (Hermes, OpenCode, ZCode)."""
+"""Local token accounting for Codex, Hermes, OpenCode and ZCode."""
 
 __version__ = "1.0"

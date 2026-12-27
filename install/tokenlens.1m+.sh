@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
-# TokenLens top-bar plugin (Argos/BitBar): cache-only status feed.
-# Refreshes every 1 minute and when the menu opens — never scans.
-# The scan itself is a separate systemd timer (tokenlens-scan.timer).
-exec /home/sakib/tokenlens/tokenlens status --argos
+# Argos re-reads the cache every minute and when the dropdown opens.
+program="$HOME/tokenlens/tokenlens"
+if [[ ! -x "$program" ]]; then
+    printf '%s\n' 'TokenLens | iconName=dialog-warning-symbolic' '---' 'TokenLens is not installed' 'Retry | refresh=true'
+    exit 0
+fi
+if ! result=$("$program" status --argos); then
+    printf '%s\n' 'TokenLens | iconName=dialog-warning-symbolic' '---' 'Could not read the usage cache' 'Retry | refresh=true'
+    exit 0
+fi
+printf '%s\n' "$result"

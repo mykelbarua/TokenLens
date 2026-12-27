@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TokenLens entry point. Usage: tokenlens doctor|scan|today|sessions."""
+"""TokenLens CLI and desktop launcher. Run tokenlens --help for commands."""
 import os
 import sys
 

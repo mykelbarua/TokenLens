@@ -1,0 +1,112 @@
+/* Native GTK widgets keep their focus rings and the system's text scaling. */
+window.tokenlens { background: var(--paper); color: var(--ink); }
+.tokenlens label { font-feature-settings: "tnum"; }
+.tokenlens .warning { color: var(--warning); }
+.tokenlens .muted { color: var(--muted); }
+.tokenlens .subtle { color: var(--secondary); }
+.tokenlens .accent { color: var(--accent); }
+.tokenlens .caption { font-size: 0.93rem; }
+.tokenlens .strong, .tokenlens .metric { font-weight: 650; }
+.tokenlens .page-title { font-weight: 680; font-size: 1.22rem; letter-spacing: -0.38px; }
+.tokenlens .section { font-size: 1.15rem; font-weight: 670; letter-spacing: -0.25px; }
+.tokenlens .rule { background: var(--line); min-height: 1px; min-width: 1px; }
+.tokenlens .small-button { min-height: 26px; min-width: 26px; padding: 2px; border-radius: 7px; color: var(--muted); }
+.tokenlens .small-button:hover { color: var(--ink); }
+.tokenlens .point:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 5px; }
+.tokenlens .empty-title { font-size: 1.45rem; font-weight: 700; }
+
+/* The sidebar carries the selection across all three views. */
+.tokenlens .rail { background: var(--rail); border-right: 1px solid var(--line); }
+.tokenlens .brand { font-size: 1.27rem; font-weight: 730; letter-spacing: -0.6px; }
+.tokenlens .nav, .tokenlens .agent { color: var(--secondary); background: transparent; box-shadow: none;
+  padding: 5px 11px; min-height: 30px; border-radius: 8px; font-weight: 510; }
+.tokenlens .nav { font-size: 1.02rem; }
+.tokenlens .agent { min-height: 28px; }
+.tokenlens .nav:hover, .tokenlens .agent:hover { background: var(--hover); color: var(--ink); }
+.tokenlens .nav:checked { background: var(--active); color: var(--accent); font-weight: 640; }
+.tokenlens .agent:checked { background: var(--line); color: var(--ink); font-weight: 620; }
+.tokenlens .rail-title { font-size: 0.93rem; font-weight: 620; color: var(--secondary); }
+.tokenlens .count, .tokenlens .rail-note { font-size: 0.89rem; color: var(--muted); font-weight: 480; }
+.tokenlens .nav:checked .count, .tokenlens .agent:checked .count { color: inherit; }
+.tokenlens .status { color: var(--muted); font-size: 0.92rem; padding: 4px 10px; font-weight: 470; }
+
+/* Titlebar and time controls */
+.tokenlens .bar { background: var(--paper); padding: 0 9px 0 25px; border-bottom: 1px solid var(--line); }
+.tokenlens .period { padding: 3px; background: var(--plate); border-radius: 9px; }
+.tokenlens .period button { background: transparent; color: var(--muted); font-size: 0.93rem; font-weight: 550;
+  padding: 3px 12px; min-width: 0; min-height: 21px; border-radius: 6px; box-shadow: none; }
+.tokenlens .period button:checked { background: var(--selected); color: var(--ink);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.12); font-weight: 630; }
+.tokenlens .period button:hover { color: var(--ink); }
+.tokenlens .chooser > button, .tokenlens .date > button { background: transparent; color: var(--secondary);
+  padding: 4px 6px; font-weight: 530; min-height: 23px; font-size: 0.96rem; }
+.tokenlens .chooser > button:hover, .tokenlens .chooser > button:checked,
+.tokenlens .date > button:hover, .tokenlens .date > button:checked { background: var(--hover); }
+.tokenlens .bar .small-button { min-width: 23px; }
+.tokenlens .bar .small-button:disabled { opacity: 0.35; }
+.tokenlens .main-menu > button { min-width: 24px; padding: 3px; color: var(--secondary); }
+
+/* Overview */
+.tokenlens .main-value { font-size: 3.35rem; letter-spacing: -2.1px; font-weight: 685; }
+.tokenlens .unit { font-size: 1.36rem; font-weight: 480; letter-spacing: -0.35px; color: var(--muted); }
+.tokenlens .total { padding: 0; color: var(--ink); background: transparent; }
+.tokenlens .total:hover { color: var(--accent); }
+.tokenlens .change { font-size: 0.96rem; color: var(--secondary); font-weight: 625; }
+.tokenlens .prior-key { color: var(--prior); }
+.tokenlens .compare { font-size: 0.94rem; font-weight: 530; min-height: 25px; padding: 3px 9px;
+  color: var(--secondary); border: 1px solid var(--line); border-radius: 8px; }
+.tokenlens .compare:checked { background: var(--active); color: var(--accent); }
+.tokenlens .period.modes button { padding: 3px 9px; }
+.tokenlens .stats { background: var(--plate); padding: 9px 6px; border-radius: 12px; }
+.tokenlens .stat { padding: 7px 14px; border-radius: 7px; }
+.tokenlens button.stat:hover { background: var(--hover); }
+.tokenlens .stat-name, .tokenlens .stat image { font-size: 0.94rem; font-weight: 490; color: var(--muted); }
+.tokenlens .secondary-value { font-size: 1.68rem; letter-spacing: -0.6px; font-weight: 620; }
+.tokenlens .legend { font-size: 0.94rem; color: var(--secondary); font-weight: 500;
+  min-height: 22px; padding: 4px 7px; border-radius: 7px; }
+.tokenlens .legend:hover { color: var(--ink); }
+.tokenlens .link { color: var(--accent); font-weight: 560; font-size: 0.93rem; min-height: 22px; padding: 4px 3px; }
+.tokenlens .head-label { color: var(--muted); font-size: 0.91rem; font-weight: 500; }
+.tokenlens .row, .tokenlens .option { font-weight: 450; min-height: 34px; padding: 6px 9px; border-radius: 8px; }
+.tokenlens .row:hover, .tokenlens .option:hover { background: var(--hover); }
+.tokenlens .row.ranking { padding: 4px 0; min-height: 29px; }
+.tokenlens .row.ranking:hover { box-shadow: -7px 0 var(--hover), 7px 0 var(--hover); }
+.tokenlens .row .agent-name { font-weight: 545; }
+.tokenlens .code { font-family: monospace; font-size: 0.9rem; }
+
+/* A collapsed sidebar leaves room for the chart at tablet sizes. */
+.tokenlens .tight .bar { padding-left: 8px; padding-right: 5px; }
+.tokenlens .tight .period button { padding: 4px 9px; }
+.tokenlens .compact-layout .main-value { font-size: 2.7rem; letter-spacing: -1.4px; }
+.tokenlens .compact-layout .unit { font-size: 1.1rem; }
+.tokenlens .compact-layout .secondary-value { font-size: 1.42rem; }
+.tokenlens .compact-layout .stat { padding: 6px 9px; }
+.tokenlens .compact-layout .row { padding-left: 4px; padding-right: 4px; }
+.tokenlens .compact-layout .legend { padding: 3px; font-size: 0.86rem; }
+.tokenlens .compact-layout .date > button { font-size: 0.96rem; }
+.tokenlens .compact-layout .stat-name { font-size: 0.91rem; }
+.tokenlens .tiny .main-value { font-size: 2rem; letter-spacing: -1px; }
+.tokenlens .tiny .unit { font-size: 0.94rem; }
+.tokenlens .tiny .secondary-value { font-size: 1.27rem; }
+.tokenlens .tiny .page-title { font-size: 1.05rem; }
+.tokenlens .tiny .period button { padding: 3px 6px; }
+.tokenlens .tiny .date > button { font-size: 0.89rem; padding: 4px 2px; }
+.tokenlens .tiny .stats { padding: 6px 2px; }
+.tokenlens .tiny .stat { padding: 5px 4px; }
+.tokenlens .tiny .stat-name { font-size: 0.86rem; }
+.tokenlens .tiny .change, .tokenlens .tiny .caption { font-size: 0.85rem; }
+.tokenlens .tiny .compare { padding: 3px 6px; }
+.tokenlens .tiny .chooser > button { padding: 3px 4px; }
+
+
+/* Results */
+.tokenlens .table-head { padding: 0 9px; }
+.tokenlens .sort { padding: 3px 0; min-width: 0; min-height: 25px; font-weight: 500; }
+.tokenlens .sort.current .head-label, .tokenlens .sort.current image, .tokenlens .sort-agent.current { color: var(--accent); }
+.tokenlens .sort-agent { font-weight: 535; color: var(--secondary); padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.tokenlens .table-row { min-height: 44px; padding: 6px 9px; }
+.tokenlens .table-row image:last-child { color: var(--muted); }
+.tokenlens .filter { background: var(--active); color: var(--accent); margin-bottom: 10px; padding: 4px 8px; font-weight: 550; }
+.tokenlens .model-link { padding: 0; min-height: 0; }
+.tokenlens .model-link:hover .head-label { color: var(--accent); }
+.tokenlens .compact-layout .table-head { padding: 0 4px; }

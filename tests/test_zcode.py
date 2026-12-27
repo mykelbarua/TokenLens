@@ -44,6 +44,16 @@ class TestZcode(TlTest):
         self.assertEqual(rows[0][8], 200 + 800 + 0 + 100)
         self.assertEqual(rows[0][8], 1000 + 100)
 
+    def test_cached_input_not_counted_twice_in_hour_and_minute(self):
+        p = zcode_db(self.path("z.db"), [
+            ("s1", "m", 1000, 100, 50, 0, 800, T_MS, "completed"),
+        ])
+        scan_zcode(self.cache, p)
+        minute = time.strftime("%Y-%m-%dT%H:%M", time.localtime(T_MS / 1000))
+        self.assertEqual(self.cache.minute_total(minute, minute), 1100)
+        self.assertEqual(self.cache.hour_totals(minute[:13], minute[:13]),
+                         [(minute[:13], 1100)])
+
     def test_net_negative_clamped_and_counted(self):
         p = zcode_db(self.path("z.db"), [
             ("s1", "m", 100, 10, 0, 0, 200, T_MS, "completed"),

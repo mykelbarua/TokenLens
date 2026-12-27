@@ -1,166 +1,106 @@
-# TokenLens v1
+# TokenLens
 
-Lean token accounting you can trust, from local agent databases.
-**Hermes · OpenCode · ZCode** — Python stdlib only, read-only against agent DBs,
-no network, no installs, no dollar costs, no GUI.
+TokenLens shows how many tokens Codex, Hermes, OpenCode and ZCode used on this computer. The desktop dashboard and GNOME panel read the same local SQLite cache. No account sign-in or API key is needed.
 
-## Run
+## Get started
 
-    ~/tokenlens/tokenlens doctor            # paths found, schema OK/missing, row counts
-    ~/tokenlens/tokenlens scan              # incremental scan (cache by file mtime/size)
-    ~/tokenlens/tokenlens today             # per-agent + per-model totals for today
-    ~/tokenlens/tokenlens sessions --limit 20
-    ~/tokenlens/tokenlens status            # cache-only bar feed (top bar)
-    ~/tokenlens/tokenlens status --json     #   machine-readable (+ elapsed_ms)
-    ~/tokenlens/tokenlens status --argos    #   Argos/BitBar panel format
+Run these commands from the checkout with Python 3.11 or newer.
 
-`today`/`sessions`/`status` read the cache and warn when a source changed
-since the last scan. `scan` is safe to rerun anytime; unchanged files are
-skipped by mtime/size fingerprint; `--force` rescans everything.
+    ./tokenlens doctor
+    ./tokenlens scan
+    ./tokenlens dashboard
 
-## Top bar (Argos) — INSTALLED 2026-12-23 (GNOME Shell 51.1)
+The CLI and panel feed use Python’s standard library. The desktop app also needs GTK 4.16+, libadwaita 1.6+, PyGObject and Pycairo with GI support. On Fedora the relevant packages are python3-gobject, python3-cairo, gtk4 and libadwaita. The program can use the system Python for the dashboard if your current interpreter lacks GTK bindings.
 
-`status` is the feed: **cache-only** (never opens an agent DB, never scans —
-enforced by a unit test), totals via SQLite SUM/GROUP BY, ~60 ms wall, ~20 MB.
+## Dashboard
 
-Installed pieces (sources of truth kept in `install/`, deployed copies here):
+**Overview** opens on the last 30 days. Choose Today, 7 days or 30 days, or use the calendar to set the end date. Dates use local time. Click the large token total to copy the exact number. The sidebar shows each agent’s usage in the selected period. Choose an agent to filter all three pages. On smaller windows, open the sidebar with the top-left button or Ctrl+B.
 
-- **Extension**: p-e-w/argos master (declares GNOME 51 support) cloned to
-  `~/argos-src`, symlinked as
-  `~/.local/share/gnome-shell/extensions/argos@pew.worldwidemann.com`, and
-  added to `org.gnome.shell enabled-extensions` (the running shell cannot see
-  a newly symlinked extension on Wayland, so `gnome-extensions enable` failed;
-  the gsettings key is read at login — same end state).
-- **Plugin**: `~/.config/argos/tokenlens.1m+.sh` — runs `status --argos`
-  every 60 s and when the menu opens (verified against Argos's
-  `utilities.js parseFilename`). Cache only — never scans on refresh.
-- **Scan timer**: `~/.config/systemd/user/tokenlens-scan.{service,timer}` —
-  every 3 min, `MemoryMax=128M`, `Nice=10`, absolute paths, user-level only.
+**Explore the timeline** with the pointer or arrow keys. Click a day or press Enter to see hourly totals. Alt+Up returns to your previous range. The activity calendar shows the most recent 13 calendar weeks for the selected agent. Pick a square to open that day, even if it’s outside the current chart.
 
-Button: compact today total only (`118.7M`); amber when stale. Dropdown:
-summary (Today / Yesterday / 7 days / 30 days), per-day bars for the last 7
-and 30 days (`--Thu 24  ████░░░░░░  118.7M` — monospace, fixed width, scaled
-to the max day, newest first), agent splits (today with per-model `----`
-level-2 submenus, 7d, 30d — zero agents hidden; agents with <30 days of data
-in the window are labelled honestly, e.g. `(10 days of data)`), last-scan
-time, `Refresh` (cache-only re-read) and `Scan now` (click action).
-`unescape=false` stops Argos compressing whitespace so columns align; the
-`--`/`----` nesting is verified against Argos `utilities.js parseLine`.
-Exact counts live in `--json` and the plain terminal view; the dropdown
-uses human-short numbers only.
+Switch to stacked bars for usage by agent. Select a legend entry to isolate that agent. When a comparison is available, **Compare** adds the previous period as a dashed line. Hover over a point for exact numbers from both periods. Today’s comparison stops at the same local minute yesterday.
 
-## Agent logos in the dropdown
+**Models and Sessions** support search and sorting across all matching rows. Select a column twice to reverse its order. On narrow windows, use the sort menu and the direction button beside it. Use the arrows below the table to browse 50 results at a time.
 
-Real logos found ON THIS PC (no downloads, nothing drawn), converted to
-32x32 PNG with PIL (already installed) and embedded as base64 constants in
-`tl/icons.py` — generated by `tools/build_icons.py`, provenance recorded in
-the module header:
+A session that uses multiple models counts once per agent. Sessions with no recorded tokens are excluded. Open a model and choose **View sessions** to see just its contribution to each session. Remove the model filter to return to full session totals for that agent.
 
-- hermes:   `~/.local/share/icons/hicolor/32x32/apps/hermes.png` via
-  `Icon=hermes` in `~/.local/share/applications/com.nousresearch.hermes.desktop`
-  (verified identical to the official `~/.hermes/hermes-agent/assets/icon-master.svg`
-  — the Hermes icon really is the retro character mascot, not a placeholder)
-- opencode: `/usr/share/icons/hicolor/32x32/apps/opencode-rune.png` via
-  `Icon=opencode-rune` in `opencode-rune.desktop`
-- zcode:    `~/.local/share/icons/hicolor/512x512/apps/zcode.png` via
-  `Icon=zcode` in `zcode.desktop`, downscaled 512→32 (PIL LANCZOS)
+Session details show the full ID and the recorded activity count. Codex and ZCode count requests, Hermes counts ledger batches and OpenCode counts updates observed by TokenLens. These units differ across agents. When only one model is active, Overview shows its busiest sessions.
 
-Rendered by Argos through the `image=` attribute (base64 → GdkPixbuf,
-`lineview.js:46-54`); `status` reads only the compiled-in constants — never
-icon files (test-enforced by `test_status_opens_no_files`: status opens zero
-files through `builtins.open`). An agent with no logo constant gets its
-colored-dot emoji fallback (🔴 hermes, 🟣 opencode, 🔵 zcode) — currently
-unused since all three logos were found.
+**Copy summary** and **Export CSV** use the selected dates, agent and exact model filter. Each CSV row represents a session and model, including the full session ID. Search text only narrows the on-screen list. Choose System, Light or Dark from the menu to save the appearance under tokenlens/appearance in the user configuration directory.
 
-Rebuild after adding an agent or moving icons: `python3 tools/build_icons.py`.
+**Data sources** shows the paths, scan results and any errors. Select **Scan now** to collect changes immediately. **Full rescan** checks every source again while retaining OpenCode’s cumulative baselines.
 
-## Stage 4: UI push (chart image, Pango typography, feature pack)
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+1, Ctrl+2, Ctrl+3 | Overview, Models, Sessions |
+| Ctrl+B | Show or hide the sidebar |
+| Ctrl+F | Find a model or session |
+| Ctrl+T | Show today |
+| Alt+Left, Alt+Right | Previous or next period |
+| Alt+Up | Return from a chart drill-down |
+| Arrow keys, Home, End | Inspect the focused chart or activity calendar |
+| Enter, Escape | Open the selected day or clear the chart selection |
+| Ctrl+R or F5 | Scan now |
+| Ctrl+I | Inspect data sources |
+| Ctrl+Shift+C | Copy summary |
+| Ctrl+W or Ctrl+Q | Close the dashboard |
 
-The dropdown is glance-first, depth in submenus:
+## GNOME integration
 
-- **Header chart**: 30-day bar chart as a base64 PNG (`image=`,
-  `imageWidth=320`), drawn with PIL (already installed; nothing installed).
-  Transparent background, one accent color, today highlighted amber, subtle
-  max-day label. Cached under `.cache/` keyed by a hash of the day data —
-  pixels regenerate only when the numbers change; any chart failure falls
-  back to a text-only dropdown (test-enforced).
-- **Typography**: dim small-caps section labels, today total `size=16384`
-  bold, green/red delta vs yesterday same-time, accent-colored 7-day
-  sparkline (`▁▂▃▄▅▆▇█`), stacked input/cache/output bar under the chart.
-- **Agent rows on the main dropdown**: logo image + name + green/dim active
-  dot (activity in the last 10 min) + per-agent colored share bar +
-  right-aligned total (monospace). Per-model detail moved to `Models today`.
-- **Burn / projection** (under the today total): current-hour pace, last
-  hour, projected 24h total + ETA to beat the record day — computed from
-  **hour buckets** stored at scan time (new `usage_hour` + `activity` cache
-  tables; hour grain comes from hermes `last_seen`, zcode `started_at`,
-  opencode `created`/`updated`). Honest approximation: the running hour is
-  extrapolated at its current pace; zero pace falls back to the previous
-  hour.
-- **Submenus**: `Models today`, day bars + agent rows for 7d/30d,
-  `Breakdown today/7d/30d` (fresh input, cache read/write, output, reasoning
-  with % and colored bars, cache hit rate, per-agent accounting formula
-  note — reasoning is never double-counted), `Records` (best day, best hour,
-  streak >100M, week-over-week, top models, biggest session, milestones,
-  provider split — labeled a guess from model-name prefixes), `Today by
-  hour` (24 bars, night hours visible), `Copy summary` (wl-copy/xclip, only
-  if present). Empty sections are hidden entirely.
-- **Costs**: status internal time ~27 ms (was ~15; the extra is a handful of
-  GROUP BY queries + cached-PNG reads) — still under the 100 ms budget,
-  cache-only, test-enforced.
+The panel uses the Argos GNOME Shell extension. Install and enable Argos separately if it is absent. Its extension ID is argos@pew.worldwidemann.com. The dashboard and CLI work independently of Argos.
 
-History: the cache holds each source's full history from the first scan
-(no backfill needed). Sources with less than 30 days of data are labelled
-as such rather than padded.
-
-Note: the Hermes DB is live while you chat, so the button will show amber
-between timer scans — honest (numbers are as of the last scan, ≤3 min old).
-
-### Uninstall
-
-    systemctl --user disable --now tokenlens-scan.timer
-    rm ~/.config/systemd/user/tokenlens-scan.service ~/.config/systemd/user/tokenlens-scan.timer
+    python3 install/integrate.py --dry-run
+    python3 install/integrate.py
     systemctl --user daemon-reload
-    rm ~/.config/argos/tokenlens.1m+.sh
-    rm ~/.local/share/gnome-shell/extensions/argos@pew.worldwidemann.com   # the symlink only
-    rm -rf ~/argos-src
-    # remove from enabled list (after next login, or edit gsettings directly):
-    gnome-extensions disable argos@pew.worldwidemann.com
+    systemctl --user enable --now tokenlens-scan.timer
+    systemctl --user start tokenlens-scan.service
 
-## What counts as what (full proof: FINDINGS.md)
+The installer writes a launcher, named icons, a user service and timer, and the Argos plugin. It honors XDG_CONFIG_HOME and XDG_DATA_HOME. The default paths are under ~/.config and ~/.local/share. These files point to this checkout. Re-run the installer and reload the user service manager if you move it.
 
-| agent    | source                        | input                                                        | total |
-|----------|-------------------------------|--------------------------------------------------------------|-------|
-| hermes   | `session_model_usage` ledger  | already NET of cache (source code + 526-row proof)           | in + out + cache_r + cache_w |
-| zcode    | `model_usage` per request     | GROSS of cache_read → **subtracted** (10733/10733 identity)  | net_in + cache_r + cache_w + out |
-| opencode | `session_v2` (+ legacy db)    | NET of cache (129-row proof); reasoning independent (7-row)  | in + out + reasoning + cache_r + cache_w |
+The timer checks sources every three minutes. The panel reads the cache every minute and on opening. The dashboard also refreshes from the cache every minute. Select **Scan now** in either place for an immediate scan. The panel shows today’s total, the last 60 minute buckets, session count, and usage by agent. Expand the 7-day and 30-day rows for longer ranges. Select an agent to open that period in the existing dashboard window. Argos adds an edit-plugin shortcut at the bottom.
 
-`reasoning` is a subset of output for hermes/zcode (shown, never added); a
-separate additive counter for opencode. Day = local date: hermes batches land
-on their completion date, zcode is exact per request, opencode uses delta
-tracking (first sight → creation date, growth → update date).
+The dashboard reads the selected period on a worker thread and exits when you close its window. It defaults to GTK’s Cairo renderer to keep memory use low and respects an existing GSK_RENDERER setting. To try hardware acceleration on a high-resolution display, run `GSK_RENDERER=vulkan ./tokenlens dashboard` after closing the current window.
 
-## Safety
+The scanner and panel command exit after each run. The scheduled scanner runs at lower CPU priority with a 128 MiB memory limit. To check the most recent scheduled scan on your computer, run the following command.
 
-- Agent DBs opened `mode=ro` with busy_timeout 2000 ms (WAL-safe vs the live gateway).
-- Only `~/tokenlens/.cache/tokenlens.db` is written (gitignored).
-- Message bodies, auth tables and keys are never read; token columns, ids and
-  timestamps only. Rows streamed (`fetchmany`), aggregates only — no DB in RAM.
+    systemctl --user show tokenlens-scan.service -p Result -p MemoryPeak -p CPUUsageNSec
+
+## What the counts mean
+
+| Agent | Local source | Accounting |
+| --- | --- | --- |
+| Codex | ~/.codex/sessions and ~/.codex/archived_sessions, or CODEX_HOME | Count new usage in token_count snapshots. Cache reads and writes belong to input. Reasoning belongs to output. |
+| Hermes | ~/.hermes/state.db and profiles/*/state.db | Sum usage ledger batches at their last recorded timestamp. Input already excludes the cache. |
+| OpenCode | *.db under ~/.local/share/opencode and ~/.config/opencode | Attribute initial counters to session creation and later increases to the update time. Reasoning is separate and included once. Earlier event times are unavailable. |
+| ZCode | ~/.zcode/cli/db/db.sqlite | Subtract cache reads from gross input before displaying fresh input. Use the request start time for the chart. |
+
+The four breakdown categories add to the total. Output includes reasoning in the overview. The detail view and CSV preserve the individual counters from each source. A current-day comparison uses yesterday through the same local minute. Historical and multi-day ranges compare with the preceding calendar period.
+
+Codex usage reflects available local rollout records. Remote-only work, deleted logs and sessions without token events cannot be reconstructed. These numbers measure recorded tokens and do not estimate plan allowance, billing or time remaining. A scan follows moves between active and archived directories and excludes inherited usage from forks and resumed subagents.
+
+TokenLens skips unchanged Codex files and normally reads just the added records in growing logs. It saves the last counters, model, file size and a fingerprint to resume. If you manually edit earlier lines inside a log, use **Full rescan** to rebuild its history. The doctor command checks file metadata, while normal panel and dashboard refreshes leave the rollout directories alone.
+
+Agent databases are opened read-only. TokenLens stores counters, local times, source paths, session IDs and model names in .cache/tokenlens.db beside the program. It does not save conversations or tool output. TOKENLENS_CACHE selects another cache. TOKENLENS_HOME selects an isolated source home and takes precedence over CODEX_HOME. Use a separate cache when testing with another home.
+
+## CLI and troubleshooting
+
+    ./tokenlens today --date 2026-12-23
+    ./tokenlens sessions --limit 20
+    ./tokenlens dashboard --days 7 --agent codex
+    ./tokenlens status --json
+    ./tokenlens status --json --details --days 7 --end 2026-12-23
+    ./tokenlens status --argos
+    ./tokenlens dashboard --check
+    ./tokenlens audit
+
+If numbers look old, check **Data sources** or run ./tokenlens doctor. A failed scan retains the previous good snapshot. A missing source remains visible so that saved history can be distinguished from current data. After restoring access, run ./tokenlens scan --force. The audit checks counter identities and compares daily usage to hour and minute buckets. Missing historical OpenCode event times may be unrecoverable for sessions that grew before time tracking was enabled.
+
+    systemctl --user status tokenlens-scan.timer tokenlens-scan.service
+    gnome-extensions info argos@pew.worldwidemann.com
 
 ## Tests
 
-    cd ~/tokenlens && python3 -m unittest discover -s tests -t . -v
+    python3 -m unittest discover -s tests -t .
+    TOKENLENS_TEST_GUI=1 xvfb-run -a python3 -m unittest discover -s tests -t .
 
-43 tests with synthetic fixture DBs (real data never touched by tests),
-including a cache-only enforcement test for `status`, the
-skip-unchanged-files rule for `scan`, 7d/30d window sums vs direct SQL,
-bar-scaling edge cases (zero day, max day, all-zero window) and
-zero-agent hiding.
-
-## Layout
-
-    tokenlens     CLI entry (stdlib only)
-    tl/           db · discover · cache · collectors · cli
-    tests/        unit tests (unittest)
-    tools/        read-only schema/accounting probes (evidence for FINDINGS.md)
-    .cache/       our cache DB — the only file TokenLens writes
+The GUI tests use synthetic usage. The optional icon rebuild tool uses Pillow. See FINDINGS.md for accounting details and PROOF.md for the original three-source SQL comparison.

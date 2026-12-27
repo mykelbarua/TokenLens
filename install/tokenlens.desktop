@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TokenLens
+Comment=View local token usage for Codex, Hermes, OpenCode and ZCode
+Exec=tokenlens dashboard
+Icon=tokenlens
+StartupWMClass=io.github.sauucee.TokenLens
+Terminal=false
+StartupNotify=true
+Categories=Development;GTK;
+Keywords=Codex;Hermes;OpenCode;ZCode;tokens;usage;dashboard;

@@ -1,21 +1,15 @@
 """TokenLens CLI: doctor · scan · today · sessions · status. Plain output, result first."""
-import argparse
-import html
-import json
 import os
-import re
-import shutil
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import date, datetime, timedelta
 
-from . import chart, discover
+from . import discover
 from .cache import Cache
-from .icons import AGENT_EMOJI_FALLBACK, AGENT_ICONS
-from .collectors import (SchemaError, check_schema, scan_hermes,
-                         scan_opencode, scan_zcode)
 from .db import file_state
+from .report import AGENT_NAMES, daily_series, details, model_label as _model_label
 
 MARKS = {"scanned": "ok  ", "skipped": "skip", "missing": "MISS",
          "schema-error": "ERR ", "busy": "BUSY"}
@@ -47,28 +41,33 @@ def _stamp(ts, fmt="%Y-%m-%d %H:%M:%S"):
 
 
 def _source_states(cache):
-    """Per discovered source: (agent, path, state, registry_row).
+    """Per detected or previously scanned source: (agent, path, state, registry_row).
 
     State is decided by os.stat fingerprint comparison ONLY — no agent
     database is ever opened here (status must stay cache-only).
     """
     out = []
-    for agent, path in discover.all_sources():
+    sources = discover.all_sources()
+    for agent, path in sources:
         row = cache.source_state(agent, path)
         try:
             mtime, size = file_state(path)
         except OSError:
-            out.append((agent, path, "missing", None))
+            out.append((agent, path, "missing", row))
             continue
         if row is None:
             state = "never scanned"
         elif row[4] != "ok":
             state = f"scan {row[4]}"
-        elif (row[0], row[1]) != (mtime, size):
+        elif agent != "codex" and (row[0], row[1]) != (mtime, size):
             state = "changed"
         else:
             state = "fresh"
         out.append((agent, path, state, row))
+    # A removed volume, profile or Codex directory shouldn't silently appear
+    # as fresh usage. Keep its last good snapshot and call out the missing path.
+    for agent, path in cache.unavailable(sources):
+        out.append((agent, path, 'missing', cache.source_state(agent, path)))
     return out
 
 
@@ -78,33 +77,47 @@ def _staleness(cache):
 
 def _scan_one(cache, agent, path, force=False, progress=None):
     """(status, detail). Agent DB read-only; only the cache is written."""
+    from .collectors import SchemaError, scan_hermes, scan_opencode, scan_zcode
     try:
         mtime, size = file_state(path)
     except OSError as e:
         cache.mark_source(agent, path, None, None, 0, "missing", str(e))
         return "missing", str(e)
-    prev = cache.source_state(agent, path)
-    if (not force and prev and prev[0] == mtime and prev[1] == size
-            and prev[4] == "ok"):
-        return "skipped", "unchanged"
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
-        if agent == "hermes":
-            stats = scan_hermes(cache, path, progress)
-        elif agent == "zcode":
-            stats = scan_zcode(cache, path, progress)
-        elif agent == "opencode":
-            stats = scan_opencode(cache, path, progress)
+        with cache.source_transaction():
+            prev = cache.source_state(agent, path)
+            if (agent != 'codex' and not force and prev and prev[:2] == (mtime, size)
+                    and prev[4] == 'ok'):
+                cache.mark_source(agent, path, mtime, size, prev[3])
+                return 'skipped', 'unchanged'
+            if agent == 'codex':
+                from .codex import scan_codex
+                stats = scan_codex(cache, path, progress, force=force)
+            elif agent == 'hermes':
+                stats = scan_hermes(cache, path, progress)
+            elif agent == 'zcode':
+                stats = scan_zcode(cache, path, progress)
+            elif agent == 'opencode':
+                stats = scan_opencode(cache, path, progress)
+            else:
+                raise SchemaError(f'unknown agent {agent}')
+            cache.mark_source(agent, path, mtime, size, stats.rows)
+            if agent == 'codex' and not force and prev and not stats.changed:
+                return 'skipped', stats.notes
+    except (SchemaError, sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as exc:
+        if isinstance(exc, OSError):
+            status, detail = 'missing', str(exc)
+        elif isinstance(exc, sqlite3.OperationalError) and (
+                'locked' in str(exc) or 'busy' in str(exc)):
+            status, detail = 'busy', str(exc)
+        elif isinstance(exc, (ValueError, TypeError, OverflowError)):
+            status, detail = 'schema-error', 'Invalid timestamp or token counter'
         else:
-            raise SchemaError(f"unknown agent {agent}")
-    except SchemaError as e:
-        cache.mark_source(agent, path, mtime, size, 0, "schema-error", str(e))
-        return "schema-error", str(e)
-    except sqlite3.Error as e:
-        cache.mark_source(agent, path, mtime, size, 0, "busy", str(e))
-        return "busy", str(e)
-    dt = time.time() - t0
-    cache.mark_source(agent, path, mtime, size, stats.rows, "ok", None)
+            status, detail = 'schema-error', str(exc)
+        cache.mark_source(agent, path, mtime, size, 0, status, detail)
+        return status, detail
+    dt = time.monotonic() - t0
     detail = f"{stats.rows} rows in {dt:.1f}s"
     if stats.notes:
         detail += f" ({stats.notes})"
@@ -115,12 +128,23 @@ def _scan_one(cache, agent, path, force=False, progress=None):
 
 # --- commands -----------------------------------------------------------------
 def cmd_doctor(args):
-    cache = Cache(cache_path())
+    from .codex import inventory
+    from .collectors import check_schema
+    cache = Cache(cache_path(), readonly=True)
     sources = discover.all_sources()
     results = []
     for agent, path in sources:
+        changed = False
         try:
-            ok, detail, counts = check_schema(agent, path)
+            if agent == 'codex':
+                ok, detail = True, 'local session and archive JSONL'
+                files, fingerprint = inventory(path)
+                counts = {'rollouts': len(files)}
+                stored = cache.con.execute('SELECT value FROM meta WHERE key=?',
+                                           ('codex_inventory:' + path,)).fetchone()
+                changed = stored != (fingerprint,)
+            else:
+                ok, detail, counts = check_schema(agent, path)
         except (sqlite3.Error, OSError) as e:
             ok, detail, counts = False, f"open/read error: {e}", {}
         row = cache.source_state(agent, path)
@@ -130,13 +154,20 @@ def cmd_doctor(args):
             mtime, size = None, None
         if row is None:
             cinfo = "cache: never scanned"
-        elif (row[0], row[1]) != (mtime, size):
+        elif row[4] != 'ok':
+            cinfo = f'cache: {row[4]} ({row[5]})'
+        elif not ok:
+            cinfo = 'cache: could not verify source'
+        elif changed or (agent != 'codex' and row[:2] != (mtime, size)):
             cinfo = "cache: STALE (source changed since scan)"
+        elif _age_s(row[2]) is None or _age_s(row[2]) > STALE_AFTER_S:
+            cinfo = f'cache: STALE (last scan {_age_text(row[2])})'
         else:
             cinfo = (f"cache: scanned {_stamp(row[2], '%H:%M:%S')}"
                      f" ({row[3]} rows) · fresh")
         results.append((agent, path, ok, detail, counts, cinfo))
     n_ok = sum(1 for r in results if r[2])
+    unavailable = cache.unavailable(sources)
     missing = discover.expected_but_missing()
 
     print(f"TokenLens doctor — {_stamp(time.time())}")
@@ -150,19 +181,21 @@ def cmd_doctor(args):
         print(f"[{'OK ' if ok else 'ERR'}] {agent:<9} {_short(path)}")
         print(f"       {detail}" + (f" · {extra}" if extra else ""))
         print(f"       {cinfo}")
+    for agent, path in unavailable:
+        print(f'[MISS] {agent:<9} {_short(path)} — unavailable, showing cached history')
     if missing:
         print()
         for agent, path, why in missing:
             print(f"[MISS] {agent:<9} {_short(path)} — {why}")
     cache.close()
-    return 0 if results and n_ok == len(results) else (1 if results else 2)
+    return 0 if results and n_ok == len(results) and not unavailable else (1 if results else 2)
 
 
 def cmd_scan(args):
     cache = Cache(cache_path())
     sources = discover.all_sources()
     if not sources:
-        print("no agent databases found — check paths with: tokenlens doctor")
+        print("no usage sources found — check paths with: tokenlens doctor")
         cache.close()
         return 1
     t0 = time.time()
@@ -170,6 +203,9 @@ def cmd_scan(args):
     print(f"scanning {len(sources)} source(s)"
           + (" [force]" if args.force else "") + "…")
     counts = {k: 0 for k in MARKS}
+    for agent, path in cache.unavailable(sources):
+        counts['missing'] += 1
+        print(f'[MISS] {agent:<9} {_short(path)} — unavailable, kept cached history')
     for agent, path in sources:
         status, detail = _scan_one(cache, agent, path, force=args.force,
                                    progress=progress)
@@ -185,10 +221,13 @@ def cmd_scan(args):
 
 def cmd_today(args):
     day = args.date or time.strftime("%Y-%m-%d", time.localtime())
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except ValueError:
         print(f"bad --date {args.date!r} (want YYYY-MM-DD)")
         return 2
-    cache = Cache(cache_path())
+    cache = Cache(cache_path(), readonly=True)
     stale = _staleness(cache)
     agents, models, sessions = cache.day_usage(day)
     total = sum(a[2] for a in agents)
@@ -221,14 +260,14 @@ def cmd_today(args):
               f" in {i:>11,} · out {o:>10,} · cr {cr:>12,} · cw {cw:>9,}"
               f" · rsn {r:>10,}")
     print()
-    print("rsn: subset of out (hermes/zcode) or separate counter"
+    print("rsn: subset of out (codex/hermes/zcode) or separate counter"
           " (opencode) — see FINDINGS.md")
     cache.close()
     return 0
 
 
 def cmd_sessions(args):
-    cache = Cache(cache_path())
+    cache = Cache(cache_path(), readonly=True)
     rows = cache.top_sessions(args.limit)
     ls = cache.last_scan_at()
     print(f"TokenLens sessions — top {args.limit} by total tokens"
@@ -260,26 +299,6 @@ def cmd_sessions(args):
 
 
 # --- status (cache-only bar feed) ----------------------------------------------
-def _human(n):
-    """Compact number for the panel button: 270713318 -> '270.7M'."""
-    n = int(n)
-    if n >= 1_000_000_000:
-        return f"{n / 1e9:.1f}B"
-    if n >= 1_000_000:
-        return f"{n / 1e6:.1f}M"
-    if n >= 1_000:
-        return f"{n / 1e3:.1f}k"
-    return str(n)
-
-
-def _model_label(model):
-    """Display label for a model row. A missing model (collector wrote
-    '(unknown)') is never shown as an agent or a bare placeholder —
-    honest 'no model recorded' text instead."""
-    return ("unknown (no model recorded)"
-            if model in ("(unknown)", "unknown", "", None) else model)
-
-
 def _age_s(ts):
     return max(0.0, time.time() - ts) if ts else None
 
@@ -318,73 +337,14 @@ def _day_label(day_str):
     return date.fromisoformat(day_str).strftime("%a %d")
 
 
-def _hhmm(ts):
-    return time.strftime("%H:%M", time.localtime(ts)) if ts else "--:--"
-
-
 def _days_note(days):
     """Honest label when an agent has <30 days of data in the window."""
     return "" if days >= 30 else \
         f" ({days} day{'s' if days != 1 else ''} of data)"
 
 
-def _agent_prefix(agent):
-    """'--<name>' + Argos image attribute carrying the agent's real logo as
-    a base64 PNG constant (tl/icons.py — generated from logos found on this
-    PC; never read from disk at runtime). Agents without a logo constant
-    get their colored-dot emoji fallback beside the name instead."""
-    b64 = AGENT_ICONS.get(agent)
-    if b64:
-        return f"--{_clean(agent)}", f" | image='{b64}'"
-    emoji = AGENT_EMOJI_FALLBACK.get(agent)
-    if emoji:
-        return f"--{emoji} {_clean(agent)}", ""
-    return f"--{_clean(agent)}", ""
-
-
-# --- panel typography / feature-pack math -------------------------------------
-GREEN, RED, DIM, ACCENT = "#9ece6a", "#f7768e", "#565f89", "#7aa2f7"
-AGENT_COLORS = {"hermes": "#7aa2f7", "zcode": "#e0af68",
-                "opencode": "#9ece6a"}
-# Per-agent accounting (FINDINGS.md) — shown honestly in Breakdown footers.
-FORMULA_NOTES = {
-    "hermes": "input net of cache · reasoning ⊆ output (not added)",
-    "zcode": "input net of cache_read · reasoning ⊆ output (not added)",
-    "opencode": "counters independent · reasoning ADDED to total",
-}
-
-
-def _esc(s):
-    """Pango markup escaping — useMarkup is ON, so & < > must be entities
-    or a model name like 'A<B&Co' breaks the whole dropdown line."""
-    return html.escape(str(s), quote=False)
-
-
-def _span(text, color=None, size=None, weight=None, font=None):
-    attrs = ""
-    if color:
-        attrs += f' color="{color}"'
-    if size:
-        attrs += f' size="{size}"'
-    if weight:
-        attrs += f' weight="{weight}"'
-    if font:
-        attrs += f' font_family="{font}"'
-    return f"<span{attrs}>{text}</span>" if attrs else text
-
-
-def _spark(totals):
-    """▁▂▃▄▅▆▇█ sparkline over a chronological list, scaled to its max."""
-    chars = "▁▂▃▄▅▆▇█"
-    vmax = max(totals) if totals else 0
-    if vmax <= 0:
-        return chars[0] * len(totals)
-    return "".join(chars[min(7, 8 * v // vmax)] if v > 0 else chars[0]
-                   for v in totals)
-
-
 def burn_and_projection(cur_hour_total, prev_hour_total, elapsed_min,
-                        today_total, horizon_h=6.0):
+                        today_total, horizon_h=6.0, hour=0):
     """(rate/h, last-60-min, projection) from hour buckets. The projection
     extrapolates the last-60-min rate but is capped at `horizon_h` hours —
     no fantasy end-of-day numbers. Zero pace falls back to the previous
@@ -398,7 +358,7 @@ def burn_and_projection(cur_hour_total, prev_hour_total, elapsed_min,
         rate = 0.0
     last60 = (prev_hour_total * (60.0 - em) / 60.0 + cur_hour_total
               if em > 0 else float(prev_hour_total))
-    remaining_h = max(0.0, 24.0 - em / 60.0)
+    remaining_h = max(0.0, 24.0 - hour - em / 60.0)
     proj = today_total + last60 * min(remaining_h, horizon_h)
     return rate, last60, proj
 
@@ -452,32 +412,32 @@ def provider_split(model_rows):
     return sorted(agg.items(), key=lambda kv: -kv[1])
 
 
+def _print_status(mode, *, days=30, end=None, include_details=False):
+    with closing(Cache(cache_path(), readonly=True)) as cache:
+        data = read_status(cache, mode=mode, days=days, end=end,
+                           include_details=include_details)
+    if mode == 'json':
+        import json
+        print(json.dumps(data, indent=None if include_details else 2))
+    elif mode == 'argos':
+        print(data)
+    return 0
+
+
 def cmd_status(args):
-    """Cache-only status for top-bar extensions. Never opens an agent DB,
-    never scans. Every total is a SQLite SUM/GROUP BY aggregate — rows are
-    never fetched and looped over in Python."""
+    mode = 'argos' if args.argos else 'json' if args.json else 'plain'
+    return _print_status(mode, days=args.days, end=args.end, include_details=args.details)
+
+
+def read_status(cache, *, mode='json', days=30, end=None, include_details=True):
+    """One read-only snapshot shared by the CLI, desktop worker and panel."""
     t0 = time.monotonic()
-    cache = Cache(cache_path())
-    today_d = date.today()
-    day = today_d.strftime("%Y-%m-%d")
-    yday = (today_d - timedelta(days=1)).strftime("%Y-%m-%d")
-    start7 = (today_d - timedelta(days=6)).strftime("%Y-%m-%d")
-    start30 = (today_d - timedelta(days=29)).strftime("%Y-%m-%d")
-
-    summary = cache.day_summary(day)
-    w_yday = cache.window_totals(yday, yday)
-    w_7 = cache.window_totals(start7, day)
-    w_30 = cache.window_totals(start30, day)
-    daily7 = dict(cache.daily_totals(start7, day))
-    daily30 = dict(cache.daily_totals(start30, day))
-    ag7 = cache.agent_window_totals(start7, day)
-    ag30 = cache.agent_window_totals(start30, day)
-    hist = {r[0]: r for r in cache.history()}
-    days7 = [(today_d - timedelta(days=i)).strftime("%Y-%m-%d")
-             for i in range(0, 7)]             # newest first (Argos shape)
-    days30 = [(today_d - timedelta(days=i)).strftime("%Y-%m-%d")
-              for i in range(0, 30)]
-
+    now = time.time()
+    lt = time.localtime(now)
+    today_d = date.fromtimestamp(now)
+    day = today_d.isoformat()
+    burn_end = time.strftime('%Y-%m-%dT%H:%M', lt)
+    burn_start = time.strftime('%Y-%m-%dT%H:%M', time.localtime(now - 59 * 60))
     states = _source_states(cache)
     last_scan = cache.last_scan_at()
     age = _age_s(last_scan)
@@ -487,7 +447,55 @@ def cmd_status(args):
         stale_reasons = ["cache never scanned"]
     elif age > STALE_AFTER_S:
         stale_reasons.append(f"last scan {_age_text(last_scan)}")
+    stale_reasons.extend(f'{agent}: {state}' for agent, _, state, _ in states
+                         if state == 'missing' or state.startswith('scan '))
     stale = bool(stale_reasons)
+
+    if mode == 'argos':
+        from . import panel
+        return panel.render(cache, SCAN_CMD, today_d, now, states, last_scan,
+                            stale, burn_start, burn_end)
+
+    metadata = {
+        "today": day,
+        "generated_at": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+        "last_scan": (datetime.fromtimestamp(last_scan).astimezone().isoformat(timespec="seconds")
+                      if last_scan else None),
+        "last_scan_age_s": round(age, 1) if age is not None else None,
+        "stale": stale,
+        "stale_reasons": stale_reasons,
+        "sources": [{"agent": a, "path": p, "state": s,
+                     "scanned_at": row[2] if row else None,
+                     "rows_seen": row[3] if row else None,
+                     "scan_status": row[4] if row else None,
+                     "error": row[5] if row else None}
+                    for a, p, s, row in states],
+    }
+    if mode == 'desktop':
+        # Keep queries bounded to the chosen range and the activity calendar.
+        detail = details(cache, end or today_d, days, burn_start, burn_end)
+        monday = today_d - timedelta(days=84 + today_d.weekday())
+        calendar = daily_series(cache, monday, today_d)
+        return {**metadata, 'detail': detail, 'calendar': calendar,
+                'history': sorted({row['agent'] for row in detail['rows']})}
+
+    yday = (today_d - timedelta(days=1)).strftime("%Y-%m-%d")
+    start7 = (today_d - timedelta(days=6)).strftime("%Y-%m-%d")
+    start30 = (today_d - timedelta(days=29)).strftime("%Y-%m-%d")
+
+    summary = cache.day_summary(day)
+    w_yday = cache.window_totals(yday, yday)
+    w_7 = cache.window_totals(start7, day)
+    w_30 = cache.window_totals(start30, day)
+    daily30 = dict(cache.daily_totals(start30, day))
+    daily7 = {d: total for d, total in daily30.items() if d >= start7}
+    ag7 = cache.agent_window_totals(start7, day)
+    ag30 = cache.agent_window_totals(start30, day)
+    hist = {r[0]: r for r in cache.history()}
+    days7 = [(today_d - timedelta(days=i)).strftime("%Y-%m-%d")
+             for i in range(0, 7)]
+    days30 = [(today_d - timedelta(days=i)).strftime("%Y-%m-%d")
+              for i in range(0, 30)]
 
     today_agents = {r[0]: r for r in summary["agents"]}
     agent_names = sorted({a for a, _, _, _ in states} | set(today_agents))
@@ -498,25 +506,18 @@ def cmd_status(args):
              "output": o, "cache_read": cr, "cache_write": cw,
              "reasoning": r, "total": tot})
 
-    # --- feature pack (every number from cache SQL) ------------------------
-    lt = time.localtime()
     cur_h = lt.tm_hour
     elapsed_min = lt.tm_min + lt.tm_sec / 60.0
     hours_today = dict(cache.hour_totals(f"{day}T00", f"{day}T23"))
-    hours_yday = dict(cache.hour_totals(f"{yday}T00", f"{yday}T23"))
     prev_key = (f"{day}T{cur_h - 1:02d}" if cur_h > 0 else f"{yday}T23")
     prev_rows = cache.hour_totals(prev_key, prev_key)
     cur_hour_total = hours_today.get(f"{day}T{cur_h:02d}", 0)
     prev_hour_total = prev_rows[0][1] if prev_rows else 0
     rate_h, _last60_est, proj = burn_and_projection(
-        cur_hour_total, prev_hour_total, elapsed_min, summary["total"])
+        cur_hour_total, prev_hour_total, elapsed_min, summary["total"], hour=cur_h)
     # Burn = ACTUAL tokens in the last 60 minutes: SUM over the 60 minute
     # buckets ending at the current minute. No extrapolation, no proration
     # of the previous hour (that estimate only feeds projection_today).
-    now_min = time.localtime()
-    burn_end = time.strftime("%Y-%m-%dT%H:%M", now_min)
-    burn_start = time.strftime("%Y-%m-%dT%H:%M",
-                               time.localtime(time.time() - 59 * 60))
     last60 = cache.minute_total(burn_start, burn_end)
     split_today = cache.window_counters(day, day)
     split_30 = cache.window_counters(start30, day)
@@ -527,9 +528,6 @@ def cmd_status(args):
     counters_today = cache.agent_window_counters(day, day)
     counters7 = cache.agent_window_counters(start7, day)
     counters30 = cache.agent_window_counters(start30, day)
-    top_model_today = cache.top_models(day, day, 1)
-    top_model_7 = cache.top_models(start7, day, 1)
-    top_model_30 = cache.top_models(start30, day, 1)
     biggest = cache.biggest_session(day, day)
     record = cache.record_day()
     daily_all = cache.daily_totals_all()
@@ -541,36 +539,16 @@ def cmd_status(args):
     m_month, m_month_pct = milestone(month_total, 1_000_000_000)
     models30 = cache.top_models(start30, day, 500)
     prov30 = provider_split(models30)
-    copy_cmd = shutil.which("wl-copy") or shutil.which("xclip")
 
-    # header chart + stacked breakdown bar — PNGs cached by data hash so
-    # pixels regenerate only when the numbers change (all inside the
-    # <100 ms budget; failures fall back to text-only rendering).
-    chart_b64 = stacked_b64 = chart_cached = None
-    try:
-        chrono30 = list(reversed(days30))            # chronological
-        chart_key = "|".join(chrono30) + f"|{summary['total']}"
-        chart_b64, chart_cached = chart.cached_png(
-            "chart30", chart_key,
-            lambda: chart.render_daily_chart(
-                chrono30, [daily30.get(d, 0) for d in chrono30], day))
-        segs = [(name, sum(c[idx] for c in counters_today),
-                 chart.SEGMENT_COLORS[name])
-                for name, idx in (("input", 1), ("cache_read", 3),
-                                  ("cache_write", 4), ("output", 2))]
-        stacked_b64, _ = chart.cached_png(
-            "stacked", repr(segs[:2]),
-            lambda: chart.render_stacked(segs))
-    except Exception:
-        chart_b64 = stacked_b64 = None
+    # All current consumers draw charts directly or use text. Generating PNGs
+    # here previously created two new files on nearly every refresh.
     elapsed_ms = (time.monotonic() - t0) * 1000.0
 
-    if args.json:
+    if mode == 'json':
+        from .icons import AGENT_ICONS
         payload = {
             "ok": True,
-            "today": day,
-            "generated_at": datetime.now().astimezone().isoformat(
-                timespec="seconds"),
+            **metadata,
             "total": summary["total"],
             "sessions": summary["sessions"],
             "windows": {
@@ -678,7 +656,7 @@ def cmd_status(args):
                          "cache_read": cr, "cache_write": cw,
                          "reasoning": r, "total": t}
                         for a, i, o, cr, cw, r, t in counters30]},
-            "chart_cached": chart_cached if chart_b64 else None,
+            "chart_cached": None,
             "agents": [
                 {"agent": name,
                  "total": today_agents[name][2] if name in today_agents else 0,
@@ -686,100 +664,11 @@ def cmd_status(args):
                               if name in today_agents else 0),
                  "models": models_by_agent.get(name, [])}
                 for name in agent_names],
-            "last_scan": (datetime.fromtimestamp(last_scan).astimezone()
-                          .isoformat(timespec="seconds")
-                          if last_scan else None),
-            "last_scan_age_s": round(age, 1) if age is not None else None,
-            "stale": stale,
-            "stale_reasons": stale_reasons,
-            "sources": [{"agent": a, "path": p, "state": s,
-                         "scanned_at": row[2] if row else None,
-                         "rows_seen": row[3] if row else None,
-                         "scan_status": row[4] if row else None}
-                        for a, p, s, row in states],
-            "elapsed_ms": round(elapsed_ms, 2),
         }
-        print(json.dumps(payload, indent=2))
-        cache.close()
-        return 0
-
-    if args.argos:
-        # Argos (p-e-w/argos) / BitBar plugin format. Button = compact today
-        # total only. Dropdown: ADHD-glance first (today big, burn, projection,
-        # chart image, sparkline, agent rows) — depth lives in submenus.
-        # '--' = level-1 submenu, '----' = level-2 (utilities.js parseLine:
-        # menuLevel = leadingDashes / 2). Pango markup is ON by default, so
-        # every dynamic string goes through _esc(); everything right of the
-        # first '|' is the attribute region → attributes stay LAST on a line.
-        # 'unescape=false' disables whitespace-compression so columns align.
-        # Stale: amber button + red STALE item. Zero-agent lines hidden.
-        def img_attr(agent):
-            b64 = AGENT_ICONS.get(agent)
-            return f" | image='{b64}'" if b64 else ""
-
-        button = _human(summary["total"])
-        if stale:
-            button += " | color=#e5a50a"
-        print(button)
-        print("---")
-        print(_span("TODAY", color=DIM, size="8192")
-              + f" {_span(_human(summary['total']), size='16384', weight='bold')}"
-              + (" | unescape=false"))
-        dp = delta_pct(summary["total"],
-                       sum(v for h, v in hours_yday.items()
-                           if int(h[11:]) <= cur_h))
-        if dp is not None:
-            print(_span(f"{'▲' if dp >= 0 else '▼'} {abs(dp):.0f}% vs yday"
-                        " same time",
-                        color=GREEN if dp >= 0 else RED, size="8192")
-                  + " | unescape=false")
-        print(f"{_span('Burn', color=DIM)} "
-              f"{_span(_human(last60), weight='bold')} last hour"
-              " | unescape=false")
-        # agent rows: logo + name + total only (glance)
-        for agent, _nsess, atot in ((r[0], r[1], r[2])
-                                    for r in summary["agents"]):
-            if atot <= 0:
-                continue
-            lead = "" if AGENT_ICONS.get(agent) else \
-                AGENT_EMOJI_FALLBACK.get(agent, "•") + " "
-            row_txt = _span(f"{_esc(agent)} {_human(atot)}", weight="bold")
-            print(f"{lead}{row_txt}{img_attr(agent)} unescape=false")
-        print("---")
-        dash_cmd = (f"nohup {SCAN_CMD} dashboard >/dev/null 2>&1 &")
-        print(f"Open dashboard | bash='{dash_cmd}' terminal=false")
-        print("Last 7 days")
-        vmax7 = max([daily7.get(d, 0) for d in days7] + [0])
-        for d in days7:
-            v = daily7.get(d, 0)
-            print(f"--{_day_label(d)}  {_bar(v, vmax7)}  {_human(v)}"
-                  f" | unescape=false font=monospace")
-        for agent, nsess, atot, _dy in ag7:
-            prefix, attr = _agent_prefix(agent)
-            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}{attr}")
-        print("Last 30 days")
-        vmax30 = max([daily30.get(d, 0) for d in days30] + [0])
-        for d in days30:
-            v = daily30.get(d, 0)
-            print(f"--{_day_label(d)}  {_bar(v, vmax30)}  {_human(v)}"
-                  f" | unescape=false font=monospace")
-        for agent, nsess, atot, dy in ag30:
-            prefix, attr = _agent_prefix(agent)
-            # NOTE: the attribute must stay LAST — everything after the
-            # first '|' is Argos's attribute region, so the days note has
-            # to precede it or it would be swallowed.
-            print(f"{prefix} — {_human(atot)} · {_sess(nsess)}"
-                  f"{_days_note(dy)}{attr}")
-        print("---")
-        stale_mark = (" · " + _span("STALE", color=RED)) if stale else ""
-        print(f"{_span('Last scan', color=DIM)} {_hhmm(last_scan)}"
-              f"{stale_mark} | unescape=false")
-        print(f"Refresh | bash='{SCAN_CMD} status --argos'"
-              " terminal=false refresh=true")
-        print(f"Scan now | bash='{SCAN_CMD} scan'"
-              " terminal=false refresh=true")
-        cache.close()
-        return 0
+        if include_details:
+            payload['detail'] = details(cache, end or today_d, days, burn_start, burn_end)
+        payload['elapsed_ms'] = round((time.monotonic() - t0) * 1000, 2)
+        return payload
 
     # plain terminal output (exact counts)
     print(f"TokenLens status — {day} · cache-only · {elapsed_ms:.1f} ms")
@@ -833,14 +722,13 @@ def cmd_status(args):
           f" ({_age_text(last_scan)})")
     if stale:
         print(f"  fix: {SCAN_CMD} scan")
-    cache.close()
-    return 0
 
 
-def main(argv=None):
+def _parse_args(argv):
+    import argparse
     p = argparse.ArgumentParser(
         prog="tokenlens",
-        description="Lean local token accounting for Hermes, OpenCode and"
+        description="Lean local token accounting for Codex, Hermes, OpenCode and"
                     " ZCode. Read-only against agent databases; no network;"
                     " no dollar costs.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -865,18 +753,51 @@ def main(argv=None):
                    help="machine-readable output (includes elapsed_ms)")
     g.add_argument("--argos", action="store_true",
                    help="Argos/BitBar panel format (p-e-w/argos GNOME ext)")
+    pst.add_argument('--details', action='store_true',
+                     help='include range and session breakdown in status --json')
+    pst.add_argument('--days', type=int, choices=(1, 7, 30), default=30,
+                     help='number of days for --details (default 30)')
+    pst.add_argument('--end', type=date.fromisoformat,
+                     help='last local day for --details (YYYY-MM-DD)')
     pd = sub.add_parser("dashboard",
                         help="GTK4/libadwaita dashboard (single instance)")
     pd.add_argument("--check", action="store_true",
                     help="headless smoke: print numbers, no window")
-    pa = sub.add_parser("audit",
-                        help="cross-check cache sums vs independent SQL")
+    pd.add_argument('--days', type=int, choices=(1, 7, 30),
+                    help='open the current day, week or 30-day overview')
+    pd.add_argument('--agent', choices=tuple(AGENT_NAMES),
+                    help='open the overview filtered to this agent')
+    sub.add_parser("audit", help="cross-check cache sums vs independent SQL")
     args = p.parse_args(argv)
+    if args.cmd == 'status':
+        if args.details and not args.json:
+            pst.error('--details requires --json')
+        if args.end and (args.end < date(1, 3, 2) or args.end > date.today()):
+            pst.error('--end needs a past or current local date')
+    return args
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # Argos launches this exact command every minute and on every menu open.
+    # Keep the parser and its help machinery out of that short-lived process.
+    args = None if argv == ['status', '--argos'] else _parse_args(argv)
+    try:
+        if args is None:
+            return _print_status('argos')
+        return _dispatch(args)
+    except (sqlite3.Error, OSError, RuntimeError) as exc:
+        command = 'status' if args is None else args.cmd
+        print(f'TokenLens could not complete {command}. {exc}', file=sys.stderr)
+        return 1
+
+
+def _dispatch(args):
     if args.cmd == "dashboard":
         from . import dashboard
         if args.check:
             return dashboard.print_check()
-        return dashboard.run()
+        return dashboard.run(days=args.days, agent=args.agent)
     if args.cmd == "audit":
         from . import dashboard
         return dashboard.audit()

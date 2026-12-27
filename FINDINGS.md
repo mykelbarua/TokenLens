@@ -116,6 +116,37 @@ Session-cumulative store (164 rows; 0 NULL counters): `tokens_input`, `tokens_ou
 
 **Status: collector GO.**
 
+## 4. Codex rollout accounting
+
+Codex writes JSONL files beneath the active and archived session directories.
+The first session_meta record identifies the thread. A fork may also contain its
+parent’s header. A child may share a parent session_id while retaining its own id.
+The next turn_context supplies a model label for subsequent token events.
+
+Each event_msg of type token_count can contain an info object with cumulative
+and per-request counters. Equal consecutive totals are refreshes. TokenLens
+attributes the difference to the event’s local minute. For a fork or resumed
+subagent with inherited history the first last_token_usage is the attributable
+request. If that field is absent the first snapshot establishes the baseline.
+Resumed subagents can have a parent_thread_id and a positive
+subagent_history_start_ordinal without a forked_from_id. A parent ID alone
+does not imply inherited counters. Missing usage and incomplete lines are ignored.
+Files are revisited when their size or modification time changes. The inventory
+version also triggers a one-time rebuild of Codex usage after an accounting change.
+
+Cache version 3 adds a per-file checkpoint for append-only updates. It preserves
+the last model, fork flag and cumulative counters at the recorded byte offset.
+The scanner checks the file identity and samples the first and last 4 KiB of
+the old prefix before resuming. A missing checkpoint, partial final line,
+shorter file or failed boundary check triggers a full read of that file.
+An edit entirely inside the old prefix followed by an append can escape those
+samples. Use a full rescan after manually editing the logs. Updates to the
+checkpoint, minute, hour and day buckets share a single transaction.
+
+The total is gross input plus output. Fresh input is input less cached input and
+cache writes. Reasoning is already included in output. The regression tests cover
+both fork shapes, archived copies, duplicate snapshots, resets and partial writes.
+
 ## Total formulas (verified from source fields — not guessed)
 
 Canonical counters per agent: `input` (net), `output`, `cache_read`,
@@ -155,9 +186,10 @@ each:
 | zcode    | `model_usage`             | **gross → subtract cache_read** (10733/10733 identity) | incl. reasoning | separate | = cache_creation (always 0 today) | ⊆ output (0 violations) | net_in + cr + cw + out |
 | opencode | `session_v2` / `session`  | net (129 rows prove) | excl. reasoning (89 rows prove) | separate (129 rows prove) | independent (16 rows prove) | **independent** (7 rows prove) | in + out + reasoning + cr + cw |
 
-No accounting was left unclear → **no collector stopped**.
+The table above documents the original three SQLite collectors. Codex uses the
+rollout accounting described in section 4.
 
-## Global rules honored
+## Scope of the original database investigation
 
 - Agent DBs: read-only (`mode=ro`), busy_timeout 2000 ms, WAL-safe against the live
   gateway. The only writable file TokenLens creates is its own cache

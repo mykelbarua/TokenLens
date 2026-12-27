@@ -38,7 +38,7 @@ class TestDiscover(unittest.TestCase):
         srcs = discover.all_sources(self.home)
         self.assertEqual(srcs, [])
         missing = {a for a, _, _ in discover.expected_but_missing(self.home)}
-        self.assertEqual(missing, {"hermes", "zcode", "opencode"})
+        self.assertEqual(missing, {"hermes", "zcode", "opencode", "codex"})
 
     def test_partial_home(self):
         self.touch(".hermes/state.db")
@@ -47,7 +47,7 @@ class TestDiscover(unittest.TestCase):
         self.assertEqual(len(discover.hermes_dbs(self.home)), 1)
         # hermes main DB found; only the (informational) profiles-glob note remains
         missing = {a for a, _, _ in discover.expected_but_missing(self.home)}
-        self.assertEqual(missing, {"hermes", "zcode", "opencode"})
+        self.assertEqual(missing, {"hermes", "zcode", "opencode", "codex"})
         hermes_notes = [w for a, _, w in discover.expected_but_missing(self.home)
                         if a == "hermes"]
         self.assertEqual(hermes_notes, ["no profile DBs (glob empty)"])

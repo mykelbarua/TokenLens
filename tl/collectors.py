@@ -267,7 +267,7 @@ def scan_zcode(cache, path, progress=None):
                 if net < 0:
                     stats.bump("net_input_negative")
                     net = 0
-                row_total = i + cr + cw + o  # same formula as day rollup
+                row_total = net + cr + cw + o
                 key = (sid if sid is not None else UNKNOWN,
                        model if model else UNKNOWN, day_of(started, ms=True))
                 a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
@@ -319,7 +319,26 @@ def scan_opencode(cache, path, progress=None):
         missing = [c for c in OPENCODE_NEED if c not in _columns(con, table)]
         if missing:
             raise SchemaError(f"missing columns: {missing}")
-        seen = cache.all_seen("opencode", path)
+        # Counters belong to the session. Its model label can change between
+        # scans, so comparing on (session, model) would charge all tokens again.
+        seen = {}
+        for (sid, model), (values, at) in cache.all_seen("opencode", path).items():
+            if sid not in seen or seen[sid][2] <= at:
+                seen[sid] = (values, model, at)
+        # Earlier caches recorded daily totals before time buckets existed.
+        # A single first-sight event on the creation day is recoverable. Never
+        # invent times for a historical aggregate of multiple increments.
+        missing = []
+        for table_name in ('usage_hour', 'usage_minute'):
+            missing.append(not cache.con.execute(
+                f"SELECT 1 FROM {table_name} WHERE agent='opencode' AND source=? LIMIT 1",
+                (path,)).fetchone())
+        backfill = {}
+        if seen and any(missing):
+            backfill = {sid: (day, total) for sid, day, total in cache.con.execute(
+                "SELECT session_id, MIN(day), SUM(total) FROM usage "
+                "WHERE agent='opencode' AND source=? GROUP BY session_id "
+                "HAVING SUM(events)=1", (path,))}
         now = time.time()
         n_first = n_grew = n_same = 0
         cur = con.execute(
@@ -333,10 +352,19 @@ def scan_opencode(cache, path, progress=None):
                 break
             for sid, model, i, o, cr, cw, r, created, updated in rows:
                 stats.rows += 1
-                counters = tuple(_ints((i, o, cr, cw, r)))
+                counters = tuple(max(0, n) for n in _ints((i, o, cr, cw, r)))
                 model = parse_model(model)
                 sid = sid if sid is not None else UNKNOWN
-                prev = seen.get((sid, model))
+                prev = seen.get(sid)
+                if (sid in backfill and created is not None and
+                        backfill[sid][0] == day_of(created, ms=True)):
+                    cache.add_buckets(
+                        'opencode', path, hour_of(created, ms=True) if missing[0] else None,
+                        minute_of(created, ms=True) if missing[1] else None,
+                        backfill[sid][1], float(updated or created) / 1000.0)
+                if prev and prev[1] != model:
+                    cache.con.execute("DELETE FROM seen WHERE agent='opencode' "
+                                      "AND source=? AND session_id=?", (path, sid))
                 if prev is None:
                     deltas = counters
                     day = day_of(created, ms=True)

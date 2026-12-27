@@ -151,3 +151,35 @@ class TestOpenCode(TlTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHistory(TlTest):
+    def test_old_cache_backfills_missing_first_sight_buckets_without_adding_tokens(self):
+        path = oc_db(self.path('o.db'), [
+            ('s', 'm', 30, 4, 10, 2, 5, CREATED, CREATED + DAY_MS),
+        ])
+        scan_opencode(self.cache, path)
+        for table in ('usage_hour', 'usage_minute', 'activity'):
+            self.cache.con.execute('DELETE FROM ' + table)
+        self.cache.commit()
+        before = self.usage()
+        scan_opencode(self.cache, path)
+        self.assertEqual(self.usage(), before)
+        minute = time.strftime('%Y-%m-%dT%H:%M', time.localtime(CREATED/1000))
+        self.assertEqual(self.cache.minute_total(minute, minute), 51)
+        self.assertEqual(self.cache.hour_totals(minute[:13], minute[:13]),
+                         [(minute[:13], 51)])
+        self.assertIn('opencode', self.cache.agent_activity())
+
+    def test_model_switch_counts_only_session_growth(self):
+        path = oc_db(self.path('o.db'), [('s', 'a', 100, 10, 0, 0, 5, CREATED, CREATED)])
+        scan_opencode(self.cache, path)
+        db = sqlite3.connect(path)
+        db.execute("UPDATE session_v2 SET model='b',tokens_input=120")
+        db.commit()
+        scan_opencode(self.cache, path)
+        db.execute("UPDATE session_v2 SET model='a',tokens_input=125")
+        db.commit()
+        db.close()
+        scan_opencode(self.cache, path)
+        self.assertEqual([(r[1], r[8]) for r in self.usage()], [('a', 120), ('b', 20)])

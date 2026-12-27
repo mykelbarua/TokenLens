@@ -65,3 +65,79 @@ class TestScanSkip(TlTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScanIntegrity(TlTest):
+    def test_wal_only_write_is_detected(self):
+        p = oc_db(self.path('source #1?.db'))
+        writer = sqlite3.connect(p)
+        self.addCleanup(writer.close)
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('PRAGMA wal_autocheckpoint=0')
+        self.assertEqual(_scan_one(self.cache, 'opencode', p)[0], 'scanned')
+        before = os.stat(p).st_mtime_ns
+        writer.execute('UPDATE session_v2 SET tokens_input=100')
+        writer.commit()
+        self.assertEqual(os.stat(p).st_mtime_ns, before)
+        self.assertEqual(_scan_one(self.cache, 'opencode', p)[0], 'scanned')
+        self.assertEqual(self.usage()[0][8], 101)
+
+    def test_successful_check_of_unchanged_source_renews_freshness(self):
+        p = oc_db(self.path('o.db'))
+        _scan_one(self.cache, 'opencode', p)
+        self.cache.con.execute('UPDATE sources SET scanned_at=123')
+        self.cache.commit()
+        self.assertEqual(_scan_one(self.cache, 'opencode', p)[0], 'skipped')
+        self.assertGreater(self.cache.last_scan_at(), 123)
+
+    def test_read_failure_keeps_last_good_usage_and_delta_baseline(self):
+        p = oc_db(self.path('o.db'))
+        _scan_one(self.cache, 'opencode', p)
+        db = sqlite3.connect(p)
+        db.execute('UPDATE session_v2 SET tokens_input=200')
+        db.execute("INSERT INTO session_v2 VALUES ('s2','m','broken',1,0,0,0,1,1)")
+        db.commit()
+        db.close()
+        result, _ = _scan_one(self.cache, 'opencode', p, force=True)
+        self.assertEqual(result, 'schema-error')
+        self.assertEqual(self.usage()[0][8], 11)
+        self.assertEqual(self.cache.all_seen('opencode', p)[('s1','m1')][0][0], 10)
+
+    def test_migration_invalidates_only_affected_fingerprints(self):
+        from tl.cache import Cache
+        path = self.path('migration.db')
+        old = Cache(path)
+        for agent in ('opencode', 'hermes', 'zcode'):
+            old.mark_source(agent, '/file', 14, 25, 1)
+        old.set_seen('opencode', '/file', 's', 'm', (1, 2, 3, 4, 5), 12)
+        old.con.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
+        old.con.execute('DROP TABLE codex_files')
+        old.commit()
+        old.close()
+        new = Cache(path)
+        self.addCleanup(new.close)
+        self.assertIsNone(new.source_state('opencode', '/file')[0])
+        self.assertIsNone(new.source_state('zcode', '/file')[0])
+        self.assertEqual(new.source_state('hermes', '/file')[0], 14)
+        self.assertEqual(new.all_seen('opencode', '/file')[('s', 'm')][0], (1, 2, 3, 4, 5))
+        self.assertEqual(new.con.execute('SELECT count(*) FROM codex_files').fetchone()[0], 0)
+
+    def test_v2_upgrade_preserves_codex_rollups_and_allows_old_files_to_remain_unchanged(self):
+        from tl.cache import Cache
+        path = self.path('legacy 100% #?.db')
+        old = Cache(path)
+        old.replace_usage('codex', '/log', {('abc', 'm', '2026-01-02'): (10, 2, 0, 0, 1, 12, 1)})
+        old.con.execute('ALTER TABLE codex_files DROP COLUMN checkpoint')
+        old.con.execute("INSERT INTO codex_files VALUES('/root','/log','abc',7,120,5,1)")
+        old.con.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+        old.commit()
+        old.close()
+        new = Cache(path)
+        self.addCleanup(new.close)
+        self.assertEqual(new.con.execute('SELECT size,events,checkpoint FROM codex_files').fetchone(),
+                         (120, 1, None))
+        reader = Cache(path, readonly=True)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.day_summary('2026-01-02')['total'], 12)
+        with self.assertRaises(sqlite3.OperationalError):
+            reader.con.execute('DELETE FROM codex_files')

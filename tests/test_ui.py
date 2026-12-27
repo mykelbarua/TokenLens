@@ -1,0 +1,556 @@
+"""Run with TOKENLENS_TEST_GUI=1 under a private display. Uses a synthetic cache."""
+import os
+import time
+import unittest
+from datetime import date, timedelta
+from unittest.mock import patch
+
+from tests.helpers import TlTest
+
+
+@unittest.skipUnless(os.getenv('TOKENLENS_TEST_GUI') == '1', 'requires a private GTK display')
+class TestDashboard(TlTest):
+    @classmethod
+    def setUpClass(cls):
+        import gi
+        gi.require_version('Gtk', '4.0')
+        gi.require_version('Adw', '1')
+        from gi.repository import Adw, Gio
+        Adw.init()
+        cls.app = Adw.Application(application_id='io.github.sauucee.TokenLens.Test',
+                                  flags=Gio.ApplicationFlags.NON_UNIQUE)
+        cls.app.register(None)
+
+    def wait(self, ready):
+        from gi.repository import GLib
+        context = GLib.MainContext.default()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            context.iteration(False)
+            if ready():
+                return
+            time.sleep(0.004)
+        self.fail('GTK did not reach the expected state')
+
+    def setUp(self):
+        super().setUp()
+        from tl.ui import DashboardWindow
+        patcher = patch.dict(os.environ, TOKENLENS_HOME=self.tmp.name,
+                             TOKENLENS_CACHE=self.cache.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        today = date.today().isoformat()
+        earlier = (date.today() - timedelta(days=4)).isoformat()
+        self.cache.replace_usage('codex', '/fake', {
+            ('s1', 'gpt-test', today): (3, 10, 100, 0, 2, 113, 1),
+            ('s2', 'different', earlier): (20, 1, 0, 0, 0, 21, 1),
+        }, hours={today + 'T00': (113, 1)})
+        self.cache.replace_usage('hermes', '/fake', {
+            ('s', 'model', today): (10, 4, 10, 0, 2, 24, 1),
+        }, hours={today + 'T00': (24, 1)})
+        root = os.path.join(self.tmp.name, '.codex')
+        os.makedirs(os.path.join(root, 'sessions'))
+        self.cache.mark_source('codex', root, time.time(), 1, 2)
+        self.win = DashboardWindow(self.app, self.cache.path)
+        self.addCleanup(self.win.close)
+        self.win.present()
+        self.wait(lambda: self.win.data and not self.win.loading)
+
+    def widgets(self, kind, parent=None):
+        def walk(widget):
+            if not widget.get_visible():
+                return
+            if isinstance(widget, kind):
+                yield widget
+            child = widget.get_first_child()
+            while child:
+                yield from walk(child)
+                child = child.get_next_sibling()
+        return list(walk(parent or self.win.get_content()))
+
+    def visible_text(self, parent=None):
+        from gi.repository import Gtk
+        return [item.get_text() for item in self.widgets(Gtk.Label, parent)]
+
+    def timeline(self):
+        from tl.plots import Timeline
+        charts = self.widgets(Timeline)
+        self.assertEqual(len(charts), 1)
+        return charts[0]
+
+    def test_period_agent_and_search_are_consistent(self):
+        self.assertIn('Codex', self.visible_text())
+        self.assertIn('158', self.visible_text())
+        self.win.select_agent('codex')
+        self.assertIn('134', self.visible_text())
+        self.win.select_range(1)
+        self.wait(lambda: not self.win.loading)
+        self.assertIn('113', self.visible_text())
+        self.win.select_page('Models')
+        self.assertIn('gpt-test', self.visible_text())
+        self.assertNotIn('different', self.visible_text())
+        self.win.search.set_text('not present')
+        self.wait(lambda: 'No matches' in self.visible_text())
+        self.win.search.set_text('gpt')
+        self.wait(lambda: 'gpt-test' in self.visible_text())
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.search.get_text(), 'gpt')
+        self.assertIn('gpt-test', self.visible_text())
+        self.win.select_page('Sessions')
+        self.assertIn('s1', self.visible_text())
+        self.assertNotIn('s2', self.visible_text())
+
+    def test_replacing_the_overview_releases_old_charts(self):
+        import gc
+        import weakref
+        from tl.plots import Timeline
+        old = []
+        for agent in ('codex', None, 'hermes', None):
+            chart = self.timeline()
+            self.assertIsInstance(chart, Timeline)
+            old.append(weakref.ref(chart))
+            del chart
+            self.win.select_agent(agent)
+        gc.collect()
+        self.assertEqual(sum(ref() is not None for ref in old), 0)
+
+    def test_page_switches_reuse_the_snapshot_and_model_navigation_renders_once(self):
+        from tl.report import summarize
+        with patch('tl.ui.summarize', wraps=summarize) as aggregate:
+            self.win.select_page('Sessions')
+            self.win.select_page('Models')
+            aggregate.assert_not_called()
+            with patch.object(self.win, '_render', wraps=self.win._render) as render:
+                self.win._model_sessions(self.win.view['models'][0])
+                render.assert_called_once()
+            self.assertEqual(aggregate.call_count, 1)
+            self.win._clear_model()
+            self.assertEqual(aggregate.call_count, 1)
+
+    def test_one_model_overview_shows_meaningful_session_counts(self):
+        from tl.ui import event_count, pct
+        self.assertEqual(pct(99_999, 100_000), '>99.9%')
+        self.assertEqual(pct(100, 100), '100.0%')
+        self.assertEqual(pct(1, 100_000), '<0.1%')
+        for agent, unit in (('hermes', 'batches'), ('opencode', 'updates'),
+                            ('codex', 'requests'), ('zcode', 'requests')):
+            self.assertEqual(event_count({'agent': agent, 'events': 3}), f'3 {unit}')
+        self.win.select_agent('codex')
+        self.win.select_range(1)
+        self.wait(lambda: not self.win.loading)
+        self.assertIn('1 request', self.visible_text())
+        self.win._detail(self.win.view['sessions'][0])
+        dialog = self.win.get_visible_dialog()
+        self.assertIn('gpt-test', self.visible_text(dialog))
+        self.assertIn('1 request', self.visible_text(dialog))
+        dialog.force_close()
+
+    def test_stale_snapshot_offers_a_scan_and_failed_sources_offer_details(self):
+        self.win.data['stale'] = True
+        self.win._status()
+        self.assertEqual(self.win.banner.get_button_label(), 'Scan now')
+        with patch.object(self.win, 'reload') as refresh:
+            self.win.banner.emit('button-clicked')
+            refresh.assert_called_once_with(scan=True)
+        self.win.data['sources'][0]['state'] = 'missing'
+        self.win._status()
+        self.assertEqual(self.win.banner.get_button_label(), 'Data sources')
+
+    def test_close_releases_window_and_data_even_in_a_long_running_application(self):
+        import gc
+        import weakref
+        from tl.ui import DashboardWindow
+        window = DashboardWindow(self.app, self.cache.path)
+        window.present()
+        self.wait(lambda: window.data and not window.loading)
+        window.select_page('Sessions')
+        window.select_page('Overview')
+        ref = weakref.ref(window)
+        window.close()
+        del window
+        self.wait(lambda: len(self.app.get_windows()) == 1)
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_refresh_does_not_spawn_a_second_python_or_compute_unused_records(self):
+        with patch('tl.dashboard._cli', side_effect=AssertionError('spawned CLI')), \
+                patch('tl.cache.Cache.daily_totals_all', side_effect=AssertionError('queried history')):
+            self.win.select_range(1)
+            self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.data['detail']['days'], 1)
+        self.assertEqual(self.win.view['total'], 137)
+
+    def test_session_pages_bound_widget_count_and_reset_after_search(self):
+        today = date.today().isoformat()
+        self.cache.replace_usage('codex', '/more', {
+            (f'example-{i:03d}', 'm', today): (i, 0, 0, 0, 0, i, 1)
+            for i in range(100, 216)
+        })
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.win.select_page('Sessions')
+        self.assertIn('1–50 of 119', self.visible_text())
+        self.assertIn('example-215', self.visible_text())
+        self.assertNotIn('example-101', self.visible_text())
+        self.assertFalse(self.win.previous_page.get_sensitive())
+        self.win.next_page.emit('clicked')
+        self.assertIn('51–100 of 119', self.visible_text())
+        self.assertNotIn('example-215', self.visible_text())
+        self.win.next_page.emit('clicked')
+        self.assertFalse(self.win.next_page.get_sensitive())
+        self.assertIn('example-101', self.visible_text())
+        self.win.previous_page.emit('clicked')
+        self.assertIn('51–100 of 119', self.visible_text())
+        self.win.search.set_text('example-201')
+        self.wait(lambda: 'example-201' in self.visible_text())
+        self.assertFalse(self.win.pager.get_visible())
+        self.win.search.set_text('')
+        self.wait(lambda: self.win.pager.get_visible())
+        self.assertIn('1–50 of 119', self.visible_text())
+        self.win.select_page('Overview')
+        self.assertFalse(self.win.pager.get_visible())
+
+    def test_previous_period_navigation_and_latest_request_win(self):
+        yesterday = date.today() - timedelta(days=1)
+        self.win.select_range(7, yesterday)
+        self.win.select_range(1, yesterday)
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.data['detail']['days'], 1)
+        self.assertEqual(self.win.data['detail']['end'], yesterday.isoformat())
+        self.assertIn('No usage in this period', self.visible_text())
+        self.win.select_range(7)
+        self.wait(lambda: not self.win.loading)
+        self.assertIn('158', self.visible_text())
+
+    def test_requested_period_never_exports_the_previous_snapshot(self):
+        from threading import Event
+        from tl import dashboard
+        loaded = Event()
+        original = dashboard.load_status
+        def blocked(*args, **kwargs):
+            loaded.wait(5)
+            return original(*args, **kwargs)
+        self.win.select_page('Models')
+        with patch('tl.dashboard.load_status', side_effect=blocked):
+            try:
+                self.win.reload()
+                self.win.select_range(1)
+                self.assertFalse(self.win.body.get_sensitive())
+                self.assertFalse(self.win.table_controls.get_sensitive())
+                with patch.object(self.win, '_copy') as copy, patch('tl.dashboard.csv_data') as csv:
+                    self.win._copy_summary()
+                    self.win._export()
+                    copy.assert_not_called()
+                    csv.assert_not_called()
+            finally:
+                loaded.set()
+                self.wait(lambda: not self.win.loading)
+        self.assertTrue(self.win.table_controls.get_sensitive())
+        self.assertEqual(self.win.view['total'], 137)
+
+    def test_scanning_an_empty_source_changes_the_empty_state(self):
+        self.win.select_range(1, date.today() - timedelta(days=2))
+        self.wait(lambda: not self.win.loading)
+        self.win.data['last_scan'] = None
+        self.win._render()
+        self.assertIn('No usage scanned yet', self.visible_text())
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.assertIn('No usage in this period', self.visible_text())
+
+    def test_layout_fits_a_narrow_window_and_readable_details(self):
+        from gi.repository import Gtk
+        self.win.set_default_size(360, 710)
+        self.wait(lambda: 0 < self.win.get_width() <= 360)
+        minimum = self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        self.assertLessEqual(minimum, 350)
+        self.win.select_page('Models')
+        self.assertLessEqual(self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0], 350)
+        self.win.set_default_size(1152, 774)
+        self.wait(lambda: self.win.get_width() > 1040)
+        self.win._detail(self.win.view['models'][0])
+        self.wait(lambda: self.win.get_visible_dialog() is not None and
+                  self.win.get_visible_dialog().get_width() > 0)
+        self.assertGreaterEqual(self.win.get_visible_dialog().get_width(), 380)
+        self.win.get_visible_dialog().force_close()
+
+    def test_large_text_fits_with_all_agents_and_the_comparison_enabled(self):
+        from gi.repository import Gtk
+        for i, agent in enumerate(('opencode', 'zcode')):
+            self.cache.replace_usage(agent, '/more', {
+                ('s', 'agent', str(date.today())): (i + 2, 0, 0, 0, 0, i + 2, 1),
+            })
+        self.cache.replace_usage('codex', '/older', {
+            ('s', 'a', str(date.today() - timedelta(days=30))): (10, 0, 0, 0, 0, 10, 1),
+        })
+        settings = Gtk.Settings.get_default()
+        font = settings.props.gtk_font_name
+        try:
+            settings.props.gtk_font_name = 'Adwaita Sans 13.75'
+            self.win.reload()
+            self.wait(lambda: not self.win.loading)
+            self.win.bars_button.set_active(True)
+            self.win.compare_button.set_active(True)
+            for width in (550, 360):
+                self.win.set_default_size(width, 710)
+                self.wait(lambda: width - 20 <= self.win.get_width() <= width)
+                self.assertLessEqual(self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0],
+                                     self.win.get_width())
+        finally:
+            settings.props.gtk_font_name = font
+
+    def test_compact_sort_can_reverse_a_column_missing_from_the_header(self):
+        self.win.set_default_size(360, 710)
+        self.wait(lambda: self.win.tiny)
+        self.win.select_page('Models')
+        self.win.sort_dropdown.set_selected(4)  # Fresh input
+        self.assertEqual(self.win.sort, 'Fresh input')
+        self.assertIn('different', self.visible_text(self.win.rows.get_first_child()))
+        self.win.reverse_sort.emit('clicked')
+        self.assertFalse(self.win.descending)
+        self.assertIn('gpt-test', self.visible_text(self.win.rows.get_first_child()))
+        self.win.sort_buttons['Tokens'].emit('clicked')
+        self.assertTrue(self.win.descending)
+        self.assertEqual(self.win.sort_dropdown.get_selected(), 0)
+
+    def test_large_text_day_drilldown_keeps_title_and_request_count_readable(self):
+        from gi.repository import Gtk
+        settings = Gtk.Settings.get_default()
+        font = settings.props.gtk_font_name
+        self.addCleanup(setattr, settings.props, 'gtk_font_name', font)
+        settings.props.gtk_font_name = 'Adwaita Sans 13.75'
+        self.win.set_default_size(360, 710)
+        self.wait(lambda: self.win.tiny and self.win.get_width() <= 360)
+        self.win.select_agent('codex')
+        self.win._inspect_day(date.today() - timedelta(days=4))
+        self.wait(lambda: not self.win.loading and self.win.timeline and self.win.timeline.get_width())
+        labels = [item for item in self.widgets(Gtk.Label) if item.get_text() in ('Overview', '1 request')
+                  and item.is_ancestor(self.win.root)]
+        self.assertEqual(len(labels), 2)
+        for item in labels:
+            with self.subTest(label=item.get_text()):
+                self.assertFalse(item.get_layout().is_ellipsized())
+
+    def test_large_current_day_counts_fit_a_small_window(self):
+        from gi.repository import Gtk
+        settings = Gtk.Settings.get_default()
+        self.addCleanup(setattr, settings.props, 'gtk_font_name', settings.props.gtk_font_name)
+        settings.props.gtk_font_name = 'Adwaita Sans 13.75'
+        today = str(date.today())
+        yesterday = str(date.today() - timedelta(days=1))
+        n = 623_000_000
+        self.cache.replace_usage('codex', '/large', {
+            ('s3', 'gpt-test', today): (n, 0, 0, 0, 0, n, 1),
+            ('s3', 'gpt-test', yesterday): (1, 0, 0, 0, 0, 1, 1),
+        }, hours={today + 'T00': (n, 1)}, minutes={yesterday + 'T00:00': (1, 1)})
+        self.win.set_default_size(360, 710)
+        self.wait(lambda: self.win.tiny and self.win.get_width() <= 360)
+        self.win.select_range(1)
+        self.wait(lambda: not self.win.loading and self.win.timeline and self.win.timeline.get_width())
+        self.assertTrue(self.win.compare_button.get_visible())
+        self.assertLessEqual(self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0], 350)
+
+    def test_menus_reopen_and_calendar_applies_the_selected_end_date(self):
+        from gi.repository import GLib
+        self.win._layout(1)
+        for menu in (self.win.agents, self.win.dates):
+            for _ in range(2):
+                menu.popup()
+                self.wait(lambda: menu.get_popover() and menu.get_popover().get_mapped())
+                menu.popdown()
+                self.wait(lambda: not menu.get_popover())
+        self.win.agents.popup()
+        choices = self.win.agents.get_popover().get_child()
+        choices.get_first_child().get_next_sibling().emit('clicked')
+        self.wait(lambda: self.win.agent == 'codex' and not self.win.agents.get_popover())
+        self.win.dates.popup()
+        container = self.win.dates.get_popover().get_child()
+        past = date.today() - timedelta(days=4)
+        container.get_first_child().select_day(GLib.DateTime.new_local(past.year, past.month, past.day, 12, 0, 0))
+        container.get_last_child().get_last_child().emit('clicked')
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.end, past)
+        self.assertEqual(self.win.view['total'], 21)
+        self.win.home_button.emit('clicked')
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.view['total'], 134)
+
+    def test_scan_failure_keeps_last_snapshot_and_allows_retry(self):
+        with patch('tl.dashboard.scan', return_value='Scan failed') as scan:
+            self.win.reload(scan=True, force=True)
+            self.wait(lambda: not self.win.loading)
+            scan.assert_called_once_with(self.cache.path, force=True)
+        self.assertTrue(self.win.banner.get_revealed())
+        self.assertEqual(self.win.banner.get_title(), 'Scan failed')
+        self.assertIn('158', self.visible_text())
+        self.assertTrue(self.win.refresh.get_sensitive())
+        with patch('tl.dashboard.scan', return_value=None):
+            self.win.reload(scan=True)
+            self.wait(lambda: not self.win.loading)
+        self.assertFalse(self.win.banner.get_revealed())
+
+    def test_error_loading_a_new_range_restores_the_previous_report(self):
+        with patch('tl.dashboard.load_status', side_effect=RuntimeError('unreadable')), patch('sys.stderr'):
+            self.win.select_range(1)
+            self.wait(lambda: not self.win.loading)
+        self.assertTrue(self.win.banner.get_revealed())
+        self.assertEqual(self.win.days, 30)
+        self.assertTrue(self.win.ranges[30].get_active())
+        self.assertEqual(self.win.view['total'], 158)
+        self.assertTrue(self.win.body.get_sensitive())
+
+    def test_timeline_keyboard_and_return_to_chart(self):
+        from gi.repository import Gdk
+        timeline = self.timeline()
+        timeline._key(None, Gdk.KEY_End, 0, 0)
+        self.assertEqual(timeline.selected, 29)
+        timeline._key(None, Gdk.KEY_Left, 0, 0)
+        self.assertEqual(timeline.selected, 28)
+        timeline._key(None, Gdk.KEY_Return, 0, 0)
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.days, 1)
+        self.assertEqual(self.win.end, date.today() - timedelta(days=1))
+        self.assertTrue(self.win.back_to_chart.get_visible())
+        self.win.back_to_chart.emit('clicked')
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.days, 30)
+        self.assertIsNone(self.win.end)
+        self.assertEqual(self.win.view['total'], 158)
+
+    def test_sidebar_keeps_period_totals_and_agent_scope_on_all_pages(self):
+        self.assertTrue(hasattr(self.win, 'agent_buttons'))
+        self.win.agent_buttons['codex'].emit('clicked')
+        self.assertEqual(self.win.view['total'], 134)
+        self.assertIn('24', self.visible_text(self.win.agent_buttons['hermes']))
+        self.win.tab_buttons['Sessions'].emit('clicked')
+        self.assertNotIn('model', self.visible_text(self.win.rows))
+        self.win.agent_buttons['hermes'].emit('clicked')
+        self.assertIn('model', self.visible_text(self.win.rows))
+        self.win.agent_buttons[None].emit('clicked')
+        self.assertEqual(self.win.view['total'], 158)
+        self.win.select_range(1)
+        self.wait(lambda: not self.win.loading)
+        self.assertIn('113', self.visible_text(self.win.agent_buttons['codex']))
+
+    def test_calendar_selects_exact_day_and_can_return_to_previous_range(self):
+        from gi.repository import Gdk
+        self.assertTrue(hasattr(self.win, 'activity'))
+        self.win.select_agent('codex')
+        calendar = self.win.activity
+        calendar._key(None, Gdk.KEY_End, 0, 0)
+        for _ in range(4):
+            calendar._key(None, Gdk.KEY_Up, 0, 0)
+        calendar._key(None, Gdk.KEY_Return, 0, 0)
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.end, date.today() - timedelta(days=4))
+        self.assertEqual(self.win.view['total'], 21)
+        self.win._return_to_chart()
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual((self.win.days, self.win.view['total']), (30, 134))
+
+    def test_compare_and_chart_style_survive_filters_and_only_compare_matching_periods(self):
+        last = str(date.today() - timedelta(days=30))
+        self.cache.replace_usage('codex', '/older', {
+            ('older', 'gpt-test', last): (52, 0, 0, 0, 0, 52, 1),
+        })
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.assertTrue(hasattr(self.win, 'compare_button'))
+        self.win.compare_button.set_active(True)
+        self.assertEqual(self.timeline().comparison[-1]['total'], 52)
+        self.assertTrue(self.win.prior_key.get_visible())
+        self.win.bars_button.set_active(True)
+        self.assertTrue(self.timeline().stacked)
+        self.win.select_agent('hermes')
+        self.assertTrue(self.timeline().stacked)
+        self.assertFalse(self.timeline().comparison)
+        self.win.select_agent('codex')
+        self.assertEqual(self.timeline().comparison[-1]['total'], 52)
+        self.win.compare_button.set_active(False)
+        self.assertFalse(self.timeline().comparison)
+        self.assertFalse(self.win.prior_key.get_visible())
+
+    def test_session_ids_are_compact_but_search_and_details_keep_the_full_id(self):
+        session = 'local-0123456789abcdefabcdef0123456789'
+        self.cache.replace_usage('codex', '/example', {
+            (session, 'gpt-test', str(date.today())): (403, 0, 0, 0, 0, 403, 1),
+        })
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.win.select_page('Sessions')
+        self.assertNotIn(session, self.visible_text(self.win.rows))
+        self.win.search.set_text('abcdefabcdef')
+        self.wait(lambda: self.win.query == 'abcdefabcdef')
+        self.assertIn('gpt-test', self.visible_text(self.win.rows))
+        self.assertNotIn('s1', self.visible_text(self.win.rows))
+        self.win.rows.get_last_child().emit('clicked')
+        self.wait(lambda: self.win.get_visible_dialog() is not None)
+        self.assertIn(session, self.visible_text(self.win.get_visible_dialog()))
+        self.win.get_visible_dialog().force_close()
+
+    def test_default_overview_fits_with_four_models_in_both_chart_modes(self):
+        self.cache.replace_usage('codex', '/new', {
+            ('session', 'fourth', str(date.today())): (33, 0, 0, 0, 0, 33, 1),
+        })
+        self.win.reload()
+        self.wait(lambda: not self.win.loading and self.win.timeline.get_height() > 0)
+        for bars in (False, True):
+            self.win.bars_button.set_active(bars)
+            minimum = self.win.body.measure(self.win.body.get_orientation(), self.win.body.get_width())[0]
+            self.assertLessEqual(minimum, self.win.scroll.get_height())
+
+    def test_table_search_and_headers_stay_accessible_and_sort_values_numerically(self):
+        self.win.select_page('Models')
+        self.assertFalse(self.win.search.is_ancestor(self.win.scroll))
+        self.assertFalse(self.win.table_header.is_ancestor(self.win.scroll))
+        self.win.sort_buttons['Fresh input'].emit('clicked')
+        self.assertIn('different', self.visible_text(self.win.rows.get_first_child()))
+        self.win.sort_buttons['Fresh input'].emit('clicked')
+        self.assertIn('gpt-test', self.visible_text(self.win.rows.get_first_child()))
+        self.win.sort_buttons['Output'].emit('clicked')
+        self.assertIn('gpt-test', self.visible_text(self.win.rows.get_first_child()))
+
+    def test_model_drill_down_filters_contributions_by_agent_and_exact_model(self):
+        from gi.repository import Gtk
+        self.cache.replace_usage('codex', '/multi', {
+            ('s1', 'gpt-test-large', str(date.today())): (50, 0, 0, 0, 0, 50, 1),
+        })
+        self.cache.replace_usage('hermes', '/other', {
+            ('other', 'gpt-test', str(date.today())): (40, 0, 0, 0, 0, 40, 1),
+        })
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.win.select_page('Models')
+        self.win._detail(self.win.view['models'][0])
+        self.wait(lambda: self.win.get_visible_dialog() is not None)
+        buttons = self.widgets(Gtk.Button, self.win.get_visible_dialog())
+        actions = [b for b in buttons if 'View sessions' in self.visible_text(b)]
+        self.assertEqual(len(actions), 1)
+        actions[0].emit('clicked')
+        self.wait(lambda: not self.win.get_visible_dialog())
+        self.assertEqual(self.win.page, 'Sessions')
+        self.assertEqual(self.win.agent, 'codex')
+        self.assertIn('113', self.visible_text(self.win.rows))
+        self.assertNotIn('other', self.visible_text(self.win.rows))
+        self.assertNotIn('s2', self.visible_text(self.win.rows))
+        with patch.object(self.win, '_copy') as copy:
+            self.win._copy_summary()
+            self.assertIn('113 tokens · 1 session', copy.call_args.args[0])
+            self.assertIn('codex · gpt-test', copy.call_args.args[0])
+        self.win.clear_model.emit('clicked')
+        self.assertIn('163', self.visible_text(self.win.rows))
+        self.assertIn('s2', self.visible_text(self.win.rows))
+
+    def test_choice_of_appearance_is_remembered(self):
+        from gi.repository import Adw
+        from tl.ui import preferred_theme
+        with patch.dict(os.environ, XDG_CONFIG_HOME=self.tmp.name):
+            self.win._choose_theme('Dark')
+            self.assertEqual(preferred_theme(), Adw.ColorScheme.FORCE_DARK)
+            self.assertTrue(self.win.style.get_dark())
+            self.win._choose_theme('Light')
+            self.assertEqual(preferred_theme(), Adw.ColorScheme.FORCE_LIGHT)
+            self.assertFalse(self.win.style.get_dark())
+            self.win._choose_theme('System')
+            self.assertEqual(preferred_theme(), Adw.ColorScheme.DEFAULT)

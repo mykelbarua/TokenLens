@@ -9,9 +9,22 @@ from contextlib import redirect_stdout
 from datetime import date, timedelta
 from unittest import mock
 
-from tl.cli import (_human, burn_and_projection, delta_pct, main, milestone,
+from pathlib import Path
+
+from tl.panel import compact as _human
+from tl.cli import (burn_and_projection, delta_pct, main, milestone,
                     provider_split, streak_gt, week_compare)
 from tests.helpers import TlTest
+
+
+def register_hermes(cache, home, rows):
+    # A discoverable but deliberately invalid database catches any accidental
+    # read of agent data during a cache-only status request.
+    db = Path(home) / '.hermes/state.db'
+    db.parent.mkdir(exist_ok=True)
+    db.write_bytes(b'not a database')
+    st = db.stat()
+    cache.mark_source('hermes', str(db), st.st_mtime, st.st_size, rows)
 
 
 class TestStatus(TlTest):
@@ -49,9 +62,7 @@ class TestStatus(TlTest):
         }, hours={f"{day}T{time.localtime().tm_hour:02d}": (425, 2),
                   f"{yday}T{time.localtime().tm_hour:02d}": (1000, 3)},
             minutes={time.strftime("%Y-%m-%dT%H:%M"): (425, 2)})
-        now = time.time()
-        self.cache.mark_source("hermes", "/fake/hermes.db", now, 1000, 4,
-                               "ok", None)
+        register_hermes(self.cache, self.home, 4)
 
     def run_status(self, *flags):
         buf = io.StringIO()
@@ -88,9 +99,10 @@ class TestStatus(TlTest):
         boom = AssertionError("status touched an agent DB or ran a scan")
         with mock.patch("tl.collectors.ro_open", side_effect=boom), \
                 mock.patch("tl.db.ro_open", side_effect=boom), \
-                mock.patch("tl.cli.scan_hermes", side_effect=boom), \
-                mock.patch("tl.cli.scan_zcode", side_effect=boom), \
-                mock.patch("tl.cli.scan_opencode", side_effect=boom):
+                mock.patch("tl.collectors.scan_hermes", side_effect=boom), \
+                mock.patch("tl.collectors.scan_zcode", side_effect=boom), \
+                mock.patch("tl.collectors.scan_opencode", side_effect=boom), \
+                mock.patch("tl.codex.scan_codex", side_effect=boom):
             for flags in ([], ["--json"], ["--argos"]):
                 out = self.run_status(*flags)
                 self.assertTrue(out.strip())
@@ -108,7 +120,7 @@ class TestStatus(TlTest):
         self.assertFalse(payload["stale"])
         self.assertEqual(payload["stale_reasons"], [])
         argos = self.run_status("--argos")
-        self.assertFalse(argos.startswith("0 | color=#e5a50a"))
+        self.assertNotIn("dialog-warning", argos.splitlines()[0])
         self.assertNotIn("STALE", argos)
 
     def test_stale_when_last_scan_old(self):
@@ -128,8 +140,8 @@ class TestStatus(TlTest):
         self.assertEqual(payload["agents"], [])
         self.assertTrue(payload["stale"])  # never scanned
         argos = self.run_status("--argos")
-        # empty cache is "never scanned" -> stale -> amber-marked button
-        self.assertEqual(argos.splitlines()[0], "0 | color=#e5a50a")
+        self.assertEqual(argos.splitlines()[0], "0 | iconName=dialog-warning-symbolic")
+        self.assertIn('No local usage sources found', argos)
         # empty sections are hidden: no Models/Breakdown/hour/Records rows
         self.assertNotIn("Models today", argos)
         self.assertNotIn("Breakdown", argos)
@@ -139,12 +151,14 @@ class TestStatus(TlTest):
         self.assertIn("cache-only", plain)
         self.assertIn("Today", plain)
 
-    def test_dashboard_loads_status_json_only(self):
-        """Stage 3b: the dashboard reads ONLY `status --json` (cache-only),
-        no DB queries of its own. Numbers must match the JSON exactly."""
+    def test_dashboard_and_cli_share_the_same_cache_report(self):
+        """The desktop reads the CLI report directly without JSON serialization."""
         from tl import dashboard
         self.seed()
         d = dashboard.load_status(self.cache.path)
+        compact = dashboard.load_status(self.cache.path, compact=True)
+        self.assertEqual(compact['detail'], d['detail'])
+        self.assertEqual(compact['sources'], d['sources'])
         self.assertEqual(d["total"], 425)
         self.assertEqual(d["sessions"], 2)
         self.assertEqual(d["burn"]["last60"], 425)   # actual last-60-min
@@ -173,7 +187,10 @@ class TestStatus(TlTest):
 
     def test_audit_passes_on_seed(self):
         from tl import dashboard
-        self.seed()
+        day = self.today()
+        self.cache.replace_usage('hermes', '/test.db', {
+            ('s1', 'model', day): (100, 20, 50, 0, 7, 170, 1),
+        }, hours={day + 'T12': (170, 1)}, minutes={day + 'T12:34': (170, 1)})
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = dashboard.audit(self.cache.path)
@@ -214,53 +231,18 @@ class TestStatus(TlTest):
     def test_argos_format(self):
         self.seed()
         lines = self.run_status("--argos").splitlines()
-        # button line above first separator: compact number only
-        self.assertEqual(lines[0], "425")
-        self.assertNotIn("|", lines[0])  # fresh -> no attributes
-        self.assertEqual(lines[1], "---")
-        # glance line: dim TODAY + big bold total on ONE line
-        self.assertTrue(any(
-            l.startswith('<span color="#565f89" size="8192">TODAY</span>')
-            and '<span size="16384" weight="bold">425</span>' in l
-            for l in lines))
-        # delta line: vs yday same time
-        self.assertTrue(any("% vs yday same time" in l for l in lines))
-        # burn: ACTUAL last-60-min tokens, never an extrapolated /h rate
-        self.assertTrue(any('<span color="#565f89">Burn</span> '
-                            '<span weight="bold">425</span> last hour' in l
-                            for l in lines))
-        # text-only glance: no chart image lines at all
-        self.assertFalse(any(l.startswith(" | image='") for l in lines))
-        self.assertFalse(any("imageWidth" in l for l in lines))
-        # agent rows: logo + name + total only
-        self.assertTrue(any("hermes 425" in l and "image='" in l
-                            for l in lines))
-        i_main = lines.index("---", 2)   # end of main dropdown section
-        self.assertFalse(any("████" in l for l in lines[2:i_main]))
-        # main menu exactly: dashboard, 7d, 30d
-        i2 = lines.index("---", 2)
-        i3 = lines.index("---", i2 + 1)
-        top = [l for l in lines[i2 + 1:i3] if not l.startswith("--")]
-        self.assertTrue(top[0].startswith("Open dashboard | bash="))
-        self.assertEqual([l.split(" | ")[0] for l in top
-                          if not l.startswith("--")][:3],
-                         ["Open dashboard", "Last 7 days", "Last 30 days"])
-        self.assertNotIn("Breakdown", lines)
-        self.assertNotIn("Records", lines)
-        # no depth content in Argos at all (full view lives in dashboard)
-        self.assertFalse(any(l.startswith("--Projection") for l in lines))
-        self.assertFalse(any(l.startswith("--Top model") for l in lines))
-        # footer: 3 lines, Last scan / Refresh / Scan now
-        self.assertEqual(lines[-4], "---")
-        self.assertTrue(lines[-3].startswith(
-            '<span color="#565f89">Last scan</span>'))
-        self.assertTrue(lines[-2].startswith("Refresh | bash="))
-        self.assertTrue(lines[-1].startswith("Scan now | bash="))
-        # no stray pipes outside attribute separators (bash= commands may
-        # contain a pipe inside their quoted shell command)
-        for l in lines:
-            if "bash=" not in l:
-                self.assertLessEqual(l.count("|"), 1)
+        self.assertEqual(lines[:2], ["425 | iconName=tokenlens-symbolic", "---"])
+        self.assertIn('425</span>  tokens today', lines[2])
+        self.assertIn('<b>425</b> last 60 min', lines[3])
+        self.assertIn('2 sessions', lines[3])
+        self.assertTrue(any('Hermes' in line and '425' in line and '100.0%' in line for line in lines))
+        self.assertIn('Last 7 days    <b>425</b>', lines)
+        self.assertIn('Last 30 days    <b>425</b>', lines)
+        self.assertTrue(lines[-2].startswith('Open dashboard |'))
+        self.assertIn('Updated just now', lines[-1])
+        self.assertIn('refresh=true', lines[-1])
+        self.assertNotIn('status --argos', '\n'.join(lines))
+        self.assertFalse(any(line.startswith('----') for line in lines))
 
     def test_human(self):
         self.assertEqual(_human(270_713_318), "270.7M")
@@ -339,30 +321,15 @@ class TestStatus(TlTest):
                                  {("m1s", "m1", d(10)): (10, 1, 0, 0, 0, 11, 1)})
         self.cache.replace_usage("ghost", "/fake/g.db",
                                  {("g1", "m1", d(40)): (10, 1, 0, 0, 0, 11, 1)})
-        lines = self.run_status("--argos").splitlines()
-
-        def section(name):
-            i = lines.index(name)
-            out = []
-            for l in lines[i + 1:]:
-                if l == "---" or not l.startswith("--"):
-                    break
-                if not l.startswith("----"):
-                    out.append(l)
-            return out
-
-        # main dropdown rows (level-0): today's agents only (emoji fallback
-        # may precede the monospace span — alpha has no compiled icon)
-        main_rows = [l for l in lines
-                     if 'weight="bold">alpha' in l and not l.startswith("--")]
-        self.assertTrue(any("alpha" in l for l in main_rows))
-        self.assertFalse(any("mid" in l or "ghost" in l
-                             for l in main_rows))
-        s7 = section("Last 7 days")
-        self.assertEqual(len([l for l in s7 if "—" in l]), 1)  # mid is -10d
-        s30 = section("Last 30 days")
-        self.assertEqual(len([l for l in s30 if "—" in l]), 2)  # alpha + mid
-        self.assertFalse(any("ghost" in l for l in lines))  # -40d: nowhere
+        self.cache.mark_source('alpha', '/fake/a.db', 1, 1, 1)
+        lines = self.run_status('--argos').splitlines()
+        split = next(i for i, line in enumerate(lines) if line.startswith('Last 7 days'))
+        month = next(i for i, line in enumerate(lines) if line.startswith('Last 30 days'))
+        self.assertTrue(any('Alpha' in line for line in lines[:split]))
+        self.assertTrue(any('Alpha' in line for line in lines[split:month]))
+        self.assertFalse(any('Mid' in line for line in lines[:month]))
+        self.assertTrue(any('Mid' in line for line in lines[month:]))
+        self.assertFalse(any('Ghost' in line for line in lines))
 
     def test_days_note(self):
         from tl.cli import _days_note
@@ -380,40 +347,25 @@ class TestStatus(TlTest):
         self.assertEqual(h["days"], 2)
 
 
-    def test_agent_lines_carry_real_icons(self):
-        """Agent lines carry the Argos image= attribute; base64 decodes to a
-        real PNG and equals the compiled-in constant (proof status does not
-        read icon files)."""
+    def test_agent_lines_use_named_icons(self):
         import base64
         from tl import icons
         self.seed()
-        lines = self.run_status("--argos").splitlines()
-        agent_line = next(l for l in lines
-                          if "hermes" in l and "| image='" in l
-                          and not l.startswith("--"))
-        self.assertIn("| image='", agent_line)
-        import re
-        m = re.search(r"\| image='([A-Za-z0-9+/=]+)'", agent_line)
-        b64 = m.group(1)
-        data = base64.b64decode(b64)
-        self.assertEqual(data[:4], b"\x89PNG")
-        self.assertEqual(b64, icons.AGENT_ICONS["hermes"])
-        # submenu day rows carry their own image only on agent lines; the
-        # footer lines carry none
-        self.assertFalse(any("Last scan" in l and "image=" in l
-                             for l in lines))
+        lines = self.run_status('--argos').splitlines()
+        row = next(line for line in lines if 'Hermes' in line and not line.startswith('--'))
+        self.assertIn('iconName=tokenlens-hermes', row)
+        self.assertNotIn('image=', row)
+        for agent in ('codex', 'hermes', 'opencode', 'zcode'):
+            self.assertEqual(base64.b64decode(icons.AGENT_ICONS[agent])[:4], b'\x89PNG')
 
-    def test_missing_logo_emoji_fallback(self):
-        """Agent without a logo constant: colored-dot emoji beside the name,
-        on that line only."""
+    def test_unknown_agent_is_text_only(self):
         self.seed()
-        with mock.patch("tl.cli.AGENT_ICONS", {}):
-            lines = self.run_status("--argos").splitlines()
-        agent_line = next(l for l in lines
-                          if l.startswith("--") and "hermes" in l
-                          and not l.startswith("----"))
-        self.assertTrue(agent_line.startswith("--🔴 hermes"))
-        self.assertNotIn("image=", agent_line)
+        self.cache.replace_usage('other', '/new', {
+            ('session', 'model', self.today()): (1, 2, 3, 4, 0, 10, 1)})
+        lines = self.run_status('--argos').splitlines()
+        row = next(line for line in lines if 'Other' in line)
+        self.assertNotIn('iconName=', row)
+        self.assertNotIn('bash=', row)
 
     def test_status_opens_no_files(self):
         """status reads the cache DB (C-level sqlite3, bypassing
@@ -500,7 +452,7 @@ class TestStage4(TlTest):
         self.assertNotEqual(other, None)
 
     def test_markup_escaping(self):
-        from tl.cli import _esc
+        from tl.panel import escape as _esc
         self.cache.replace_usage(
             "hermes", "/fake/h.db",
             {("s1", "A<B&Co>", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)})
@@ -523,6 +475,7 @@ class TestStage4(TlTest):
         rate2, last60_2, _ = burn_and_projection(0, 30_000_000, 15.0, 0)
         self.assertEqual(rate2, 30_000_000)
         self.assertEqual(last60_2, 30_000_000 * 0.75)
+        self.assertEqual(burn_and_projection(100, 100, 30, 500, hour=23)[2], 575)
         # nothing at all -> zeros
         self.assertEqual(burn_and_projection(0, 0, 15.0, 0), (0.0, 0.0, 0.0))
 
@@ -556,7 +509,7 @@ class TestStage4(TlTest):
         self.cache.replace_usage(
             "hermes", "/fake/h.db",
             {("s1", "m1", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)})
-        with mock.patch("tl.cli.chart.cached_png",
+        with mock.patch("tl.chart.cached_png",
                         side_effect=RuntimeError("boom")):
             out = self.run_status("--argos")
         self.assertIn("---", out)
@@ -564,11 +517,13 @@ class TestStage4(TlTest):
         self.assertNotIn("IN·CACHE·OUT", out)
 
     def test_hourly_and_burn_json(self):
+        today = date.today().isoformat()
+        now = time.localtime().tm_hour
         self.cache.replace_usage(
             "hermes", "/fake/h.db",
-            {("s1", "m1", "2026-12-24"): (10, 1, 0, 0, 0, 11, 1)},
-            hours={f"2026-12-24T{time.localtime().tm_hour:02d}": (500, 5),
-                   "2026-12-24T14": (300, 3)},
+            {("s1", "m1", today): (750, 50, 0, 0, 0, 800, 8)},
+            hours={f"{today}T{now:02d}": (500, 5),
+                   f"{today}T{(now - 1) % 24:02d}": (300, 3)},
             last_ts=time.time())
         payload = json.loads(self.run_status("--json"))
         self.assertEqual(payload["burn"]["cur_hour"], 500)
@@ -630,8 +585,7 @@ class TestStage3a(TlTest):
         self.cache.replace_usage("zcode", "/fake/z.db", {
             ("z1", "mC", d(0)): (30, 3, 0, 0, 0, 33, 1),
         }, minutes={self._min(59): (33, 1)})
-        self.cache.mark_source("hermes", "/fake/h.db", time.time(), 1, 1,
-                               "ok", None)
+        register_hermes(self.cache, self.home, 1)
 
     def test_windows_agents_splits_vs_sql(self):
         self.seed3()

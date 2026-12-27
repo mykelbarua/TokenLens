@@ -58,6 +58,26 @@ class TestTray(TlTest):
         self.assertIn('130 tokens today', stale.tip())
         self.assertLessEqual(len(stale.tip()), 127)
 
+    def test_refresh_keeps_exact_period_totals_with_one_session_count(self):
+        self.populate()
+        day = date.today()
+        self.cache.replace_usage('hermes', 'ledger', {
+            ('x', 'm', str(day - timedelta(days=ago))): (n, 0, 0, 0, 0, n, 1)
+            for ago, n in ((-1, 500), (0, 5), (7, 40), (30, 400))})
+        statements = []
+        reader = wintray.Cache(self.cache.path, readonly=True)
+        reader.con.set_trace_callback(statements.append)
+        with patch('tl.wintray.Cache', return_value=reader):
+            current = wintray.snapshot()
+        self.assertEqual(current.sessions, '2 sessions')
+        self.assertEqual(current.total, 135)
+        labels = {action: label for label, action in current.menu() if action}
+        self.assertEqual(labels[7, None], 'Last 7 days\t200')
+        self.assertEqual(labels[30, None], 'Last 30 days\t740')
+        queries = [sql for sql in statements if 'FROM usage ' in sql]
+        self.assertEqual(len(queries), 2, queries)
+        self.assertEqual(sum('DISTINCT' in sql for sql in queries), 1, queries)
+
     def test_worker_coalesces_pending_scans_and_notifies_only_on_scan(self):
         self.populate()
         api = Mock()

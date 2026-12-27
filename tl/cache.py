@@ -339,6 +339,25 @@ class Cache:
             " FROM usage WHERE day >= ? AND day <= ? AND total>0 GROUP BY agent"
             " ORDER BY SUM(total) DESC", (start_day, end_day)).fetchall()
 
+    def recent_agent_totals(self, today):
+        """Rank positive token counts for both menu periods in one pass.
+
+        Only today's menu needs distinct sessions. Avoid building temporary
+        session and day indexes for the longer, overlapping periods.
+        """
+        from datetime import timedelta
+        week = (today - timedelta(days=6)).isoformat()
+        month = (today - timedelta(days=29)).isoformat()
+        rows = self.con.execute(
+            "SELECT agent, SUM(CASE WHEN day >= ? THEN total ELSE 0 END), SUM(total)"
+            " FROM usage WHERE day BETWEEN ? AND ? AND total > 0 GROUP BY agent",
+            (week, month, today.isoformat())).fetchall()
+        return {
+            days: sorted(((row[0], row[column]) for row in rows if row[column]),
+                         key=lambda pair: (pair[1], pair[0]), reverse=True)
+            for days, column in ((7, 1), (30, 2))
+        }
+
     def top_sessions(self, limit, start_day='0001-01-01', end_day='9999-12-31'):
         """Rank whole sessions. Label each with its highest-usage model."""
         return self.con.execute('''

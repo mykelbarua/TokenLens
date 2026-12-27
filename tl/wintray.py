@@ -1,6 +1,6 @@
 """Windows notification area. The tray never imports GTK or parses agent logs."""
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date
 import sqlite3
 import subprocess
 import threading
@@ -18,13 +18,14 @@ WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP = 0x7b, 0x202, 0x205
 
 
 class Summary:
-    def __init__(self, ranges=None, last60=0, last_scan=None, problem=None):
-        self.ranges = ranges or {1: (), 7: (), 30: ()}
+    def __init__(self, agents=(), period_totals=None, last60=0, last_scan=None, problem=None):
+        self.agents = agents
+        self.period_totals = period_totals or {7: 0, 30: 0}
         self.last60 = last60
         self.last_scan = last_scan
         self.problem = problem
-        self.total = sum(r[2] for r in self.ranges[1])
-        count = sum(r[1] for r in self.ranges[1])
+        self.total = sum(r[2] for r in agents)
+        count = sum(r[1] for r in agents)
         self.sessions = f'{count:,} session' + ('' if count == 1 else 's')
 
     def tip(self):
@@ -43,12 +44,11 @@ class Summary:
         if self.last_scan or self.total:
             items += [(None, None), (f'Today\t{self.total:,} tokens', (1, None)),
                       (f'{self.sessions} · {compact(self.last60)} last 60 min', None)]
-            for agent, _, total, _ in self.ranges[1]:
+            for agent, _, total, _ in self.agents:
                 if agent in AGENT_NAMES:
                     items.append((f'{AGENT_NAMES[agent]}\t{compact(total)}', (1, agent)))
             items.append((None, None))
-            for days in (7, 30):
-                total = sum(r[2] for r in self.ranges[days])
+            for days, total in self.period_totals.items():
                 items.append((f'Last {days} days\t{compact(total)}', (days, None)))
         items.append((None, None))
         updated = time.strftime('\t%H:%M', time.localtime(self.last_scan)) if self.last_scan else ''
@@ -64,8 +64,9 @@ def snapshot():
     with closing(Cache(cache_path(), readonly=True)) as cache:
         states = _source_states(cache)
         last_scan = cache.last_scan_at()
-        ranges = {days: cache.agent_window_totals(str(day - timedelta(days=days - 1)), str(day))
-                  for days in (1, 7, 30)}
+        agents = cache.agent_window_totals(str(day), str(day))
+        period_totals = {days: sum(tokens for _, tokens in rows)
+                         for days, rows in cache.recent_agent_totals(day).items()}
         start, end = (time.strftime('%Y-%m-%dT%H:%M', time.localtime(ts))
                       for ts in (now - 59 * 60, now))
         last60 = cache.minute_total(start, end)
@@ -79,7 +80,7 @@ def snapshot():
         problem = 'Usage may be out of date'
     else:
         problem = None
-    return Summary(ranges, last60, last_scan, problem)
+    return Summary(agents, period_totals, last60, last_scan, problem)
 
 
 class Tray:

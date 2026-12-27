@@ -11,7 +11,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 
 from tests.helpers import TlTest
-from tl.cli import main
+from tl.cli import main, read_status
 
 
 class PanelTest(TlTest):
@@ -77,6 +77,34 @@ assert not unused.intersection(sys.modules), unused.intersection(sys.modules)
                                 cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('iconName=tokenlens-codex', result.stdout)
+
+    def test_menu_combines_longer_windows_and_only_counts_sessions_today(self):
+        today = date.fromisoformat(self.today)
+
+        def add(agent, *samples):
+            self.cache.replace_usage(agent, 'history', {
+                ('x', 'other', str(today - timedelta(days=ago))): (n, 0, 0, 0, 0, n, 1)
+                for ago, n in samples})
+
+        add('codex', (0, 5))  # same session as the first model
+        add('hermes', (6, 200), (7, 30), (29, 20), (30, 4000), (-1, 9000))
+        add('opencode', (7, 500))  # appears in the month only
+        add('zcode', (0, 0), (6, 0))
+        statements = []
+        self.cache.con.set_trace_callback(statements.append)
+        feed = read_status(self.cache, mode='argos')
+        self.assertIn('2 sessions', feed)
+        self.assertNotIn('ZCode', feed)
+        week, month = feed.split('Last 7 days')[1].split('Last 30 days')
+        self.assertIn('<b>365</b>', week)
+        self.assertLess(week.index('Hermes'), week.index('Codex'))
+        self.assertNotIn('OpenCode', week)
+        self.assertIn('<b>1.8k</b>', month)
+        self.assertLess(month.index('Codex'), month.index('OpenCode'))
+        self.assertLess(month.index('OpenCode'), month.index('Hermes'))
+        queries = [sql for sql in statements if 'FROM usage ' in sql]
+        self.assertEqual(len(queries), 2, queries)
+        self.assertEqual(sum('DISTINCT' in sql for sql in queries), 1, queries)
 
     def test_panel_options_still_go_through_the_argument_parser(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:

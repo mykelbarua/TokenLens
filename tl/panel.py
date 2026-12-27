@@ -87,14 +87,12 @@ def render(cache, executable, today, now, states, last_scan, stale, burn_start, 
             for agent, _, tokens, _ in agents:
                 result.append(_agent_row(executable, agent, tokens, total, 1))
         ranges = []
-        for days in (7, 30):
-            start = (today - timedelta(days=days - 1)).isoformat()
-            rows = cache.agent_window_totals(start, day)
-            amount = sum(r[2] for r in rows)
+        for days, rows in cache.recent_agent_totals(today).items():
+            amount = sum(tokens for _, tokens in rows)
             if not amount:
                 continue
             ranges.append(f'Last {days} days    <b>{compact(amount)}</b>')
-            for agent, _, tokens, _ in rows:
+            for agent, tokens in rows:
                 ranges.append('--' + _agent_row(executable, agent, tokens, amount, days))
             command = _action(executable, 'dashboard', '--days', str(days))
             ranges.append(f'--View {days}-day chart | iconName=x-office-calendar-symbolic {command}')

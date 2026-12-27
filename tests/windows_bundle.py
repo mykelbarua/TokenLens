@@ -1,4 +1,5 @@
-"""Run python tests/windows_bundle.py <unpacked folder> with external Windows Python."""
+"""Exercise an unpacked Windows bundle or an installed MSIX via its CLI alias."""
+import argparse
 import ctypes as C
 from ctypes import wintypes as W
 from contextlib import closing
@@ -45,13 +46,33 @@ def dashboard_window(thread):
     return windows[0] if windows else None
 
 
-def check(bundle, home):
+def check_package(pid, expected):
+    open_process = api._bind(api.kernel, 'OpenProcess', W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+    full_name = api._bind(api.kernel, 'GetPackageFullName', W.LONG, W.HANDLE, W.LPUINT, W.LPWSTR)
+    handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise C.WinError(C.get_last_error())
+    try:
+        name = C.create_unicode_buffer(256)
+        size = W.UINT(len(name))
+        error = full_name(handle, C.byref(size), name)
+        if error:
+            raise C.WinError(error)
+        if name.value != expected:
+            raise AssertionError(f'PID {pid} belongs to {name.value}, expected {expected}')
+    finally:
+        api.kernel.CloseHandle(handle)
+
+
+def check(bundle, home, package_full_name=None):
     gui, cli = bundle / 'TokenLens.exe', bundle / 'tokenlens-cli.exe'
     local = home / 'Local data #1'
     cache = local / 'TokenLens' / 'tokenlens.db'
     env = dict(os.environ, LOCALAPPDATA=str(local), TOKENLENS_HOME=str(home))
     for name in ('TOKENLENS_CACHE', 'CODEX_HOME', 'OPENCODE_DB', 'PYTHONHOME', 'PYTHONPATH'):
         env.pop(name, None)
+    if package_full_name is not None:
+        env['TOKENLENS_CACHE'] = str(cache)
 
     def run(*args):
         result = subprocess.run(args, cwd=home, env=env, timeout=45,
@@ -73,7 +94,10 @@ def check(bundle, home):
                 return False
 
     def desktop(role, total):
-        args = [gui] if role == 'dashboard' else [gui, 'tray']
+        if package_full_name is not None:
+            args = [cli, role]  # Launch through the registered alias, preserving package identity.
+        else:
+            args = [gui] if role == 'dashboard' else [gui, 'tray']
         process = subprocess.Popen(args, cwd=home, env=env)
         try:
             endpoint = wait_for(process, role, lambda: api.find_window(role, cache))
@@ -81,6 +105,8 @@ def check(bundle, home):
             thread = api.user.GetWindowThreadProcessId(endpoint, C.byref(pid))
             if not thread or pid.value != process.pid:
                 raise AssertionError(f'Unexpected {role} owner')
+            if package_full_name is not None:
+                check_package(pid.value, package_full_name)
             wait_for(process, f'{role} scan ({total} tokens)', lambda: scanned(total))
             if role == 'dashboard':
                 window = wait_for(process, 'GTK dashboard', lambda: dashboard_window(thread))
@@ -88,7 +114,7 @@ def check(bundle, home):
                 assert dashboard_window(thread) == window
             else:
                 window = endpoint
-                run(gui, 'tray')
+                run(*args)
             assert api.find_window(role, cache) == endpoint
             if not api.user.PostMessageW(window, api.WM_CLOSE, 0, 0):
                 raise C.WinError(C.get_last_error())
@@ -135,9 +161,13 @@ def check(bundle, home):
 
 
 if __name__ == '__main__':
-    if os.name != 'nt' or len(sys.argv) != 2:
-        sys.exit('Run on Windows with the folder containing TokenLens.exe.')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('bundle', type=Path, help='Bundle folder or WindowsApps alias directory')
+    parser.add_argument('--package-full-name', help='Expected MSIX identity for both desktop processes')
+    options = parser.parse_args()
+    if os.name != 'nt':
+        sys.exit('Run on Windows with external Python.')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tl import win32 as api
     with tempfile.TemporaryDirectory(prefix='TokenLens [測試] # ') as directory:
-        check(Path(sys.argv[1]).resolve(strict=True), Path(directory))
+        check(options.bundle.resolve(strict=True), Path(directory), options.package_full_name)

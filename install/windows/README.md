@@ -4,7 +4,9 @@ Use the x64 installer or portable ZIP on Windows 10 or 11. Both include the dash
 
 ## Verify the packages
 
-Get the **TokenLens-windows-x64** artifact from a successful [Windows workflow](../../.github/workflows/windows.yml) run for a revision you trust. Extract the downloaded artifact first. The folder should contain the setup program, portable ZIP and `SHA256SUMS`. Open PowerShell in that folder.
+Download the [installer](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64-setup.exe) or [portable ZIP](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64.zip) and save [SHA256SUMS](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/SHA256SUMS) in the same folder. Both packages are unsigned. Windows may show an unknown publisher warning.
+
+Before running setup or extracting the ZIP, open PowerShell in the download folder. Run the first command and the one for your package.
 
 ```powershell
 Get-Content .\SHA256SUMS
@@ -12,7 +14,7 @@ Get-FileHash -Algorithm SHA256 .\TokenLens-1.1.0-windows-x64-setup.exe
 Get-FileHash -Algorithm SHA256 .\TokenLens-1.1.0-windows-x64.zip
 ```
 
-Compare each hash with the line for the same file, ignoring letter case. Stop if either differs. The packages are unsigned. Matching hashes help detect corruption, but anyone who can replace both the packages and the manifest can change the hashes too.
+Compare the hash with the line for your file, ignoring letter case. If they differ, stop and download the files again from the [1.1.0 release](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0). A matching hash checks file integrity. It cannot verify the publisher's identity.
 
 ## Install or unpack
 

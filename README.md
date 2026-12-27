@@ -1,12 +1,16 @@
 # TokenLens
 
-TokenLens shows how many tokens Codex, Hermes, OpenCode and ZCode used on this computer. The dashboard, Windows tray, GNOME panel and CLI read the same local SQLite cache. No account sign-in or API key is needed.
+Track token usage across Codex, Hermes, OpenCode and ZCode on your own computer. See which models and sessions account for the most tokens, compare date ranges and export a CSV. TokenLens reads local logs and databases without an API key or account sign-in.
+
+**[Windows installer](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64.zip) · [Linux setup](#linux) · [Release notes and checksums](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0)
+
+![TokenLens showing a 30-day usage chart, agent totals, top models and token breakdown with sample data](docs/dashboard.png)
 
 ## Get started
 
 ### Windows 10 and 11 (x64)
 
-The [Windows build](.github/workflows/windows.yml) produces an installer and a portable ZIP. Both include Python and GTK. Choose the **TokenLens-windows-x64** artifact from a successful Windows workflow run and extract the outer download. These packages are unsigned. Use a trusted build and [check the SHA-256 hashes](install/windows/README.md#verify-the-packages) before opening either package.
+Download one of the [Windows packages](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0). Both include Python and GTK and run without administrator rights. The packages are unsigned. [Check the SHA-256 hash](install/windows/README.md#verify-the-packages) before opening your download.
 
 - **Install for your account** by running `TokenLens-1.1.0-windows-x64-setup.exe`. Open **TokenLens** from Start. **Start tray at sign-in** is optional and off by default.
 - **Run without installing** by extracting `TokenLens-1.1.0-windows-x64.zip`. Keep the entire `TokenLens` folder together and open `TokenLens.exe`.
@@ -17,8 +21,10 @@ See the [Windows guide](install/windows/README.md) for PowerShell commands, miss
 
 ### Linux
 
-Run these commands from the checkout with Python 3.11 or newer.
+From a terminal with Git and Python 3.11 or newer, run the following commands. If you already have the repository, start with `./tokenlens doctor` in its directory.
 
+    git clone https://github.com/sauucee/TokenLens.git
+    cd TokenLens
     ./tokenlens doctor
     ./tokenlens scan
     ./tokenlens dashboard

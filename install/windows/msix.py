@@ -81,6 +81,8 @@ def manifest(package_version, *, identity_name=None, publisher=None, publisher_d
     app = add(add(package, 'Applications'), 'Application', {
         'Id': 'TokenLens', 'Executable': 'TokenLens.exe',
         'uap10:RuntimeBehavior': 'packagedClassicApp', 'uap10:TrustLevel': 'mediumIL',
+        # Console aliases require multiple processes. TokenLens coordinates GUI instances itself.
+        'desktop4:SupportsMultipleInstances': 'true',
     })
     add(app, 'uap:VisualElements', DisplayName=display_name, BackgroundColor='transparent',
         Description='View local token usage for Codex, Hermes, OpenCode and ZCode.',

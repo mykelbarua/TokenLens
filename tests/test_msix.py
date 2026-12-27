@@ -138,11 +138,12 @@ class TestMsix(unittest.TestCase):
             uap10 = '{http://schemas.microsoft.com/appx/manifest/uap/windows10/10}'
             self.assertEqual(application.get(uap10 + 'RuntimeBehavior'), 'packagedClassicApp')
             self.assertEqual(application.get(uap10 + 'TrustLevel'), 'mediumIL')
+            desktop4 = '{http://schemas.microsoft.com/appx/manifest/desktop/windows10/4}'
+            self.assertEqual(application.get(desktop4 + 'SupportsMultipleInstances'), 'true')
             extension, = application.find('{*}Extensions')
             self.assertEqual(extension.get('Category'), 'windows.appExecutionAlias')
             self.assertEqual(extension.get('Executable'), 'tokenlens-cli.exe')
-            subsystem = '{http://schemas.microsoft.com/appx/manifest/desktop/windows10/4}Subsystem'
-            self.assertEqual(extension.find('{*}AppExecutionAlias').get(subsystem), 'console')
+            self.assertEqual(extension.find('{*}AppExecutionAlias').get(desktop4 + 'Subsystem'), 'console')
             self.assertEqual(extension.find('.//{*}ExecutionAlias').get('Alias'), 'tokenlens-cli.exe')
             visual = application.find('{*}VisualElements')
             self.assertEqual(visual.get('DisplayName'), label)

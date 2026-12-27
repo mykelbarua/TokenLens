@@ -2,6 +2,7 @@
 import os
 import time
 import unittest
+import warnings
 from datetime import date, timedelta
 from unittest.mock import Mock, call, patch
 
@@ -24,12 +25,23 @@ class TestDashboard(TlTest):
     def wait(self, ready):
         from gi.repository import GLib
         context = GLib.MainContext.default()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            context.iteration(False)
-            if ready():
-                return
-            time.sleep(0.004)
+        # Dispatch pending events immediately. Sleeping between events lets
+        # redraws starve the idle callback that delivers a finished report.
+        timeout = GLib.timeout_source_new(10_000)
+        timeout.set_priority(GLib.PRIORITY_HIGH)
+        timeout.set_callback(lambda *_: GLib.SOURCE_REMOVE)
+        timeout.attach(context)
+        try:
+            with warnings.catch_warnings():
+                # PyGObject probes the deprecated asyncio policy on every iteration.
+                warnings.filterwarnings('ignore', r"'asyncio.get_event_loop_policy' is deprecated",
+                                        DeprecationWarning, r'gi.events$')
+                while not timeout.is_destroyed():
+                    if ready():
+                        return
+                    context.iteration(True)
+        finally:
+            timeout.destroy()
         self.fail('GTK did not reach the expected state')
 
     def setUp(self):
@@ -170,12 +182,14 @@ class TestDashboard(TlTest):
         import weakref
         from tl.ui import DashboardWindow
         window = DashboardWindow(self.app, self.cache.path)
-        window.present()
-        self.wait(lambda: window.data and not window.loading)
-        window.select_page('Sessions')
-        window.select_page('Overview')
-        ref = weakref.ref(window)
-        window.close()
+        try:
+            window.present()
+            self.wait(lambda: window.data and not window.loading)
+            window.select_page('Sessions')
+            window.select_page('Overview')
+            ref = weakref.ref(window)
+        finally:
+            window.close()
         del window
         self.wait(lambda: len(self.app.get_windows()) == 1)
         gc.collect()

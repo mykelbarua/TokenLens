@@ -93,6 +93,11 @@ def check(setup, home):
         assert startup.is_file() and registration() == info
         assert cache.read_bytes() == original
         assert 'all PASS' in run(cli, 'audit')
+        # Exercise the upgraded executables with the portable smoke test's
+        # own synthetic home and cache. The installer fixture must stay intact.
+        smoke = Path(__file__).resolve().with_name('windows_bundle.py')
+        print(run(sys.executable, '-X', 'utf8', '-B', smoke, app), end='')
+        assert cache.read_bytes() == original
         remove()
         assert not startup.exists() and not menu.exists()
         assert [p for p in app.rglob('*') if p.is_file()] == [sentinel]

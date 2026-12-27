@@ -14,11 +14,14 @@ from tl.cli import main
 
 class TestDesktopLaunch(unittest.TestCase):
     def test_dashboard_defaults_to_cairo_and_respects_explicit_renderer(self):
+        # Keep the test independent of a running desktop. Importing the real
+        # Win32 bindings under patch.dict(sys.modules) also unloads ctypes
+        # afterwards and invalidates its structure types on Python 3.14.
         for requested in (None, 'vulkan', 'gl'):
             ui = Mock()
             ui.launch.side_effect = lambda *_args, **_kwargs: os.environ.get('GSK_RENDERER')
             with self.subTest(requested=requested), patch.dict(os.environ), \
-                    patch.dict(sys.modules, {'tl.ui': ui}):
+                    patch.dict(sys.modules, {'tl.ui': ui, 'tl.win32': Mock(activate_dashboard=lambda *_: False)}):
                 os.environ.pop('GSK_RENDERER', None)
                 if requested:
                     os.environ['GSK_RENDERER'] = requested

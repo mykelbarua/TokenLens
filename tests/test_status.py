@@ -498,7 +498,8 @@ class TestStage4(TlTest):
         # today below threshold and yesterday too -> zero streak
         self.assertEqual(streak_gt([(d(0), 50_000_000), (d(1), 60_000_000)],
                                    100_000_000, today), 0)
-        t, l, pct = week_compare([(d(0), 200), (d(9), 100)], today)
+        # The same weekday last week stays in the comparison even on Mondays.
+        t, l, pct = week_compare([(d(0), 200), (d(7), 100)], today)
         self.assertEqual((t, l, round(pct, 1)), (200, 100, 100.0))
         self.assertEqual(milestone(130_000_000, 50_000_000),
                          (150_000_000, 130_000_000 / 150_000_000 * 100))

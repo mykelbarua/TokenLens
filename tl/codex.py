@@ -259,13 +259,19 @@ def scan_codex(cache, root, progress=None, *, force=False):
                              'FROM codex_files WHERE root=?', (root,))}
     files, fingerprint = inventory(root)
     key = 'codex_inventory:' + root
+    unchanged = False
     if old and not force:
         stored = cache.con.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
         force = not stored or not stored[0].startswith(INVENTORY_VERSION)
+        unchanged = stored == (fingerprint,)
     kept, ids = set(), set()
-    parsed = resumed = 0
+    parsed = resumed = duplicates = 0
     for path, mtime, size in files:
         prior = old.get(path)
+        # The inventory covers every file, but codex_files only keeps one
+        # copy per thread. An unchanged, untracked copy already lost that tie.
+        if unchanged and prior is None:
+            continue
         if not force and prior and prior[:2] == (mtime, size):
             sid, ts, n = prior[2:]
         else:
@@ -275,6 +281,7 @@ def scan_codex(cache, root, progress=None, *, force=False):
                     resume = _resume(cache, root, stream, prior[1])
                 sid, daily, hours, minutes, ts, checkpoint = _parse(stream, size, stats, prior, resume)
             if sid in ids:
+                duplicates += 1
                 continue
             n = sum(row[6] for row in daily.values())
             if resume:
@@ -305,7 +312,7 @@ def scan_codex(cache, root, progress=None, *, force=False):
     cache.con.execute('INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) '
                       'DO UPDATE SET value=excluded.value WHERE value!=excluded.value',
                       (key, fingerprint))
-    stats.notes = (f'{len(kept)} rollouts, {parsed} read, {resumed} resumed, '
+    stats.notes = (f'{len(kept)} rollouts, {parsed + duplicates} read, {resumed} resumed, '
                    f'{len(removed)} removed')
     stats.changed = bool(parsed or removed)
     return stats

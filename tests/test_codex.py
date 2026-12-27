@@ -200,6 +200,64 @@ class TestCodex(TlTest):
         self.assertEqual(self.usage('codex'), [])
         self.assertNotIn('codex', self.cache.agent_activity())
 
+    def scan_with_shorter_archive_copy(self):
+        when = datetime(2026, 4, 1, 12, 0).astimezone()
+        self.write(meta('s1'), count(counters(100, 10)), when=when)
+        archived = self.root / 'archived_sessions/rollout-old.jsonl'
+        archived.parent.mkdir()
+        archived.write_bytes(self.path1.read_bytes())
+        self.write(count(counters(120, 15)), when=when)
+        self.cli('scan')
+        return archived, when
+
+    def test_unchanged_inventory_skips_duplicate_logs_but_force_rereads_them(self):
+        archived, when = self.scan_with_shorter_archive_copy()
+        before = self.snapshot()
+        with patch('tl.codex.open', side_effect=AssertionError('reopened an unchanged log')):
+            self.assertIn('skipped=1', self.cli('scan'))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.cache.con.execute('SELECT rows_seen FROM sources').fetchone(), (2,))
+
+        # A same-length manual edit with a preserved timestamp needs --force.
+        stamp = self.path1.stat().st_mtime_ns
+        self.path1.write_bytes(archived.read_bytes())
+        self.write(count(counters(180, 15)), when=when)
+        os.utime(self.path1, ns=(stamp, stamp))
+        self.assertIn('skipped=1', self.cli('scan'))
+        self.assertIn('2 read', self.cli('scan', '--force'))
+        self.assertEqual(self.usage('codex')[0][8:], (195, 2))
+
+    def test_growing_duplicate_becomes_the_source_and_can_move_without_new_data(self):
+        archived, when = self.scan_with_shorter_archive_copy()
+        self.assertEqual(self.usage('codex')[0][8:], (135, 2))
+        self.write(count(counters(140, 20)), count(counters(160, 25)), path=archived, when=when)
+        self.cli('scan')
+        self.assertEqual(self.usage('codex')[0][8:], (185, 3))
+        moved = archived.rename(archived.with_name('moved.jsonl'))
+        self.assertIn('STALE', self.cli('doctor'))
+        self.cli('scan')
+        source, = self.cache.con.execute('SELECT source FROM usage').fetchone()
+        self.assertTrue(moved.samefile(source))
+        self.assertEqual(self.usage('codex')[0][8:], (185, 3))
+        self.assertEqual(self.cache.minute_total('0000', '9999'), 185)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory symlinks')
+    def test_alternating_codex_home_alias_and_default_keeps_one_history(self):
+        self.write(meta('s1'), count(counters(100, 10)))
+        alias = self.home / 'other path'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.cli('scan')
+        with patch.dict(os.environ, HOME=str(self.home), TOKENLENS_HOME='',
+                        CODEX_HOME=str(alias), OPENCODE_DB=''):
+            self.cli('scan')
+            self.write(count(counters(140, 15)))
+            self.cli('scan')
+        self.cli('scan')
+        report = json.loads(self.cli('status', '--json'))
+        self.assertEqual([row['state'] for row in report['sources']], ['fresh'])
+        self.assertEqual(report['total'], 155)
+        self.assertEqual(self.cache.con.execute('SELECT count(*) FROM codex_files').fetchone(), (1,))
+
     @unittest.skipUnless(os.name == 'nt', 'Windows path aliases')
     def test_different_windows_path_spelling_does_not_duplicate_history(self):
         self.write(meta('s1'), count(counters(100, 10)))
@@ -220,7 +278,10 @@ class TestCodex(TlTest):
         logs.mkdir(parents=True)
         self.write(meta('s1'), count(counters(90, 10)), path=logs / 'rollout-s1.jsonl')
         with patch.dict(os.environ, CODEX_HOME=str(root), TOKENLENS_HOME=''):
-            self.assertIn(('codex', str(root)), discover.all_sources())
+            # Windows may expand an 8.3 path in the runner's temporary home.
+            paths = [p for agent, p in discover.all_sources() if agent == 'codex']
+            self.assertEqual(len(paths), 1)
+            self.assertTrue(root.samefile(paths[0]))
             with patch('tl.discover.hermes_dbs', return_value=[]), \
                     patch('tl.discover.zcode_dbs', return_value=[]), \
                     patch('tl.discover.opencode_dbs', return_value=[]):

@@ -1,10 +1,34 @@
 """Cache storage tests: delta accumulation, atomic replace, reporting queries."""
+import os
 import unittest
 
 from tests.helpers import TlTest
 
 
 class TestCache(TlTest):
+    def test_alias_keeps_the_registered_source_and_last_scan_error(self):
+        folder = self.path('profile')
+        os.mkdir(folder)
+        old = os.path.join(folder, '..', 'profile')
+        self.cache.mark_source('codex', old, 1, 2, 0, 'busy', 'in use')
+        sources, missing = self.cache.match_sources([('codex', folder)])
+        self.assertEqual(missing, [])
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(self.cache.source_state(*sources[0])[4:], ('busy', 'in use'))
+
+    def test_distinct_or_unavailable_sources_keep_separate_history(self):
+        folder = self.path('profile')
+        os.mkdir(folder)
+        other = self.path('other')
+        os.mkdir(other)
+        for agent, path in [('codex', other), ('codex', self.path('missing')), ('hermes', folder)]:
+            self.cache.mark_source(agent, path, 1, 2, 1)
+        current = [('codex', folder)]
+        sources, missing = self.cache.match_sources(current)
+        self.assertEqual(sources, current)
+        self.assertCountEqual(missing, [('codex', other), ('codex', self.path('missing')),
+                                        ('hermes', folder)])
+
     def test_add_usage_delta_accumulates_on_conflict(self):
         self.cache.add_usage_delta("opencode", "/x", ("s", "m", "2026-01-01"),
                                    (10, 5, 0, 0, 0))

@@ -138,23 +138,27 @@ class Cache:
     def match_sources(self, discovered):
         """Return stable source keys and any missing entries with saved history."""
         registered = set(self.con.execute('SELECT agent, path FROM sources'))
-        if os.name == 'nt' and registered:
-            # Some Windows filesystems preserve the supplied path spelling
-            # even after realpath(). Reuse the known key only for the same
-            # file, as individual directories can be case sensitive.
-            aliases = {(a, os.path.normcase(p)): p for a, p in registered}
-            matched = []
-            for agent, path in discovered:
-                old = aliases.get((agent, os.path.normcase(path)))
-                if old and (agent, path) not in registered:
+        missing = registered.difference(discovered)
+        if not missing:
+            return discovered, []
+        # A Windows short name, junction or symlink can change the spelling
+        # without changing the source. Verify identity only for a new path,
+        # and keep the existing key (including its incremental checkpoints).
+        matched = []
+        for agent, path in discovered:
+            if (agent, path) not in registered:
+                for prior_agent, old in sorted(missing):
+                    if agent != prior_agent:
+                        continue
                     try:
                         if os.path.samefile(old, path):
                             path = old
+                            missing.remove((agent, old))
+                            break
                     except OSError:
                         pass  # No longer accessible. Keep its history separate.
-                matched.append((agent, path))
-            discovered = matched
-        return discovered, sorted(registered.difference(discovered))
+            matched.append((agent, path))
+        return matched, sorted(missing)
 
     def mark_source(self, agent, path, mtime, size, rows_seen,
                     status="ok", error=None):

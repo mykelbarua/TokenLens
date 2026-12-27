@@ -20,7 +20,8 @@ class TestInstall(unittest.TestCase):
         self.app = self.home / "My App's folder"
         for directory in ('tl', 'install'):
             shutil.copytree(ROOT / directory, self.app / directory, ignore=shutil.ignore_patterns('__pycache__'))
-        shutil.copy2(ROOT / 'tokenlens', self.app / 'tokenlens')
+        for name in ('tokenlens', 'LICENSE'):
+            shutil.copy2(ROOT / name, self.app / name)
         self.config, self.data = self.home / 'config', self.home / 'data'
         self.env = dict(os.environ, HOME=str(self.home), TOKENLENS_HOME=str(self.home),
                         TOKENLENS_CACHE=str(self.home / 'cache.db'), XDG_CONFIG_HOME=str(self.config),
@@ -37,6 +38,9 @@ class TestInstall(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.install()
         self.assertTrue(os.access(self.panel, os.X_OK))
+        plugin = self.panel.read_text(encoding='utf-8')
+        notice = '\n'.join(line.removeprefix('# ') for line in plugin.splitlines())
+        self.assertIn((ROOT / 'LICENSE').read_text(encoding='utf-8'), notice)
         status = subprocess.check_output([self.panel], env=self.env, text=True)
         self.assertIn('No local usage sources found', status)
         icons = self.data / 'icons/hicolor'

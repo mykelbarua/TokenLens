@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 
 TEMPLATES = Path(__file__).resolve().parent
 ROOT = TEMPLATES.parent
@@ -42,6 +43,9 @@ def files(config, data):
     yield units / 'tokenlens-scan.timer', (TEMPLATES / 'tokenlens-scan.timer').read_bytes(), 0o644
     plugin = (TEMPLATES / 'tokenlens.1m+.sh').read_text().replace(
         'program="$HOME/tokenlens/tokenlens"', 'program=' + shlex.quote(binary))
+    # Keep the notice with the copied script, after its executable shebang.
+    notice = indent((ROOT / 'LICENSE').read_text(encoding='utf-8'), '# ')
+    plugin = plugin.replace('\n', '\n' + notice + '\n', 1)
     yield config / 'argos/tokenlens.1m+.sh', plugin.encode(), 0o755
 
 

@@ -143,6 +143,7 @@ def stage(app, packages, version):
                'Build recipes and source locations are available from',
                'https://github.com/msys2/MINGW-packages', '']
     notices.extend(extract(path, runtime) for path in packages)
+    shutil.copyfile(ROOT / 'LICENSE', app / 'LICENSE.txt')
     (app / 'THIRD-PARTY.txt').write_text('\n'.join(notices) + '\n', encoding='utf-8')
     trim_dlls(runtime)
     schemas = runtime / 'share/glib-2.0/schemas'

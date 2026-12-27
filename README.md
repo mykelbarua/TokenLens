@@ -127,3 +127,15 @@ If numbers look old, check **Data sources** or run ./tokenlens doctor. A failed 
     TOKENLENS_TEST_GUI=1 xvfb-run -a python3 -m unittest discover -s tests -t .
 
 The GUI tests use synthetic usage. The optional icon rebuild tool uses Pillow. See FINDINGS.md for accounting details and PROOF.md for the original three-source SQL comparison.
+
+## Code signing policy
+
+The [Windows 1.1.0 downloads](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0) are unsigned. [Check your file in PowerShell](install/windows/README.md#verify-the-packages) before opening it.
+
+For newer builds, the Windows workflow records [signed build attestations](install/windows/README.md#verify-a-newer-github-build) for the installer, ZIP and checksums after the tests pass. These records let you check the source commit and workflow that produced a file. Windows uses a separate publisher signature for its trust prompts.
+
+## License
+
+TokenLens is available under the [MIT License](LICENSE). You can use, modify and redistribute the code. Keep the copyright and permission notices with copies or substantial portions of it.
+
+Bundled libraries and third-party logos retain their own terms. The Windows packages list runtime dependencies in `THIRD-PARTY.txt` and include their license texts under `runtime/share/licenses`. The [agent icon sources](tl/icons.py) are documented separately.

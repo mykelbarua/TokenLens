@@ -66,6 +66,15 @@ class TestWindowsBuild(unittest.TestCase):
                      'lib/python3.14/lib-dynload/_sqlite3.pyd', 'share/licenses/example/COPYING'):
             self.assertTrue(build.wanted(PurePosixPath(name)), name)
 
+    def test_staged_license_matches_checkout_and_keeps_dependency_notices(self):
+        app = self.root / 'TokenLens'
+        (app / 'runtime' / build.PIXBUF).mkdir(parents=True)
+        with patch.object(build, 'trim_dlls'), patch.object(build.subprocess, 'run'):
+            build.stage(app, [], '1.2.3')
+        self.assertEqual((app / 'LICENSE.txt').read_bytes(), (build.ROOT / 'LICENSE').read_bytes())
+        self.assertIn('runtime/share/licenses', (app / 'THIRD-PARTY.txt').read_text(encoding='utf-8'))
+        self.assertIn(r'Delete "$INSTDIR\LICENSE.txt"', ''.join(build.manifest(app)).splitlines())
+
     def test_uninstall_manifest_removes_only_its_own_files_then_empty_folders(self):
         folder = self.root / 'data' / '$1'
         folder.mkdir(parents=True)

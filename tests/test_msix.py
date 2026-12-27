@@ -29,8 +29,57 @@ class TestMsix(unittest.TestCase):
             path.write_bytes(b'test')
         shutil.copyfile(msix.ROOT / 'tl/__init__.py', self.app / 'tl/__init__.py')
         shutil.copyfile(msix.ROOT / 'install/windows/TokenLens.ico', self.app / 'TokenLens.ico')
+        shutil.copyfile(msix.ROOT / 'LICENSE', self.app / 'LICENSE.txt')
         self.options = dict(app=self.app, output=self.output, identity_name='Example.TokenLens',
                             publisher='CN=Example', publisher_display_name='Example & Co.')
+
+    def test_never_replaces_a_mismatched_portable_license(self):
+        supplied = self.app / 'LICENSE.txt'
+        altered = supplied.read_bytes().replace(b'\n', b'\r\n')
+        supplied.write_bytes(altered)
+        with patch.object(subprocess, 'run') as run, self.assertRaisesRegex(ValueError, 'LICENSE.txt.*match'):
+            msix.build(**self.options, makeappx='sdk/MakeAppx.exe')
+        run.assert_not_called()
+        self.assertEqual(supplied.read_bytes(), altered)
+        self.assertFalse(self.output.exists())
+
+    @staticmethod
+    def pack_fixture(args, check):
+        staging = Path(args[args.index('/d') + 1])
+        with zipfile.ZipFile(args[args.index('/p') + 1], 'x') as package:
+            for path in staging.rglob('*'):
+                if path.is_file():
+                    package.write(path, path.relative_to(staging).as_posix())
+            package.writestr('AppxBlockMap.xml', b'block map')
+
+    @unittest.skipUnless(find_spec('PIL'), 'optional Pillow needed to create MSIX logos')
+    def test_only_the_original_110_portable_zip_can_omit_the_license(self):
+        supplied = self.app / 'LICENSE.txt'
+        supplied.unlink()
+        with patch.object(msix, 'version', return_value='1.1.1.0'), self.assertRaisesRegex(ValueError, 'LICENSE.txt'):
+            msix.build(**self.options, makeappx='sdk/MakeAppx.exe')
+        with patch.object(msix, 'version', return_value='1.1.0.0'), \
+                patch.object(subprocess, 'run', side_effect=self.pack_fixture):
+            msix.build(**self.options, makeappx='sdk/MakeAppx.exe')
+        with zipfile.ZipFile(self.output) as package:
+            self.assertEqual(package.read('LICENSE.txt'), (msix.ROOT / 'LICENSE').read_bytes())
+        self.assertFalse(supplied.exists())
+
+    @unittest.skipUnless(find_spec('PIL'), 'optional Pillow needed to create MSIX logos')
+    def test_rejects_a_missing_or_modified_license_in_the_finished_msix(self):
+        def altered(args, check):
+            staged = Path(args[args.index('/d') + 1]) / 'LICENSE.txt'
+            if missing:
+                staged.unlink()
+            else:
+                staged.write_bytes(b'altered license')
+            self.pack_fixture(args, check)
+
+        for missing in (True, False):
+            with self.subTest(missing=missing), patch.object(subprocess, 'run', side_effect=altered), \
+                    self.assertRaisesRegex(ValueError, 'LICENSE.txt'):
+                msix.build(**self.options, makeappx='sdk/MakeAppx.exe')
+            self.assertFalse(self.output.exists())
 
     def test_reject_invalid_identity_before_packing(self):
         for option in (dict(identity_name='Token Lens'), dict(identity_name='ab'),
@@ -152,15 +201,12 @@ class TestMsix(unittest.TestCase):
                 with Image.open(staging.joinpath(*PureWindowsPath(name).parts)) as logo:
                     self.assertEqual((logo.format, logo.size), ('PNG', (size, size)))
                     self.assertIsNotNone(logo.getbbox())
-            with zipfile.ZipFile(args[args.index('/p') + 1], 'x') as package_file:
-                for path in staging.rglob('*'):
-                    if path.is_file():
-                        package_file.write(path, path.relative_to(staging).as_posix())
-                package_file.writestr('AppxBlockMap.xml', b'block map')
+            self.pack_fixture(args, check)
 
         with patch.object(subprocess, 'run', side_effect=inspect):
             msix.build(**self.options, display_name=label, makeappx=tool)
-        self.assertTrue(zipfile.is_zipfile(self.output))
+        with zipfile.ZipFile(self.output) as package:
+            self.assertEqual(package.read('LICENSE.txt'), (msix.ROOT / 'LICENSE').read_bytes())
         self.assertTrue((self.app / 'Quickstart.txt').exists())
         self.assertFalse((self.app / 'AppxManifest.xml').exists())
         self.assertFalse((self.app / 'Assets').exists())

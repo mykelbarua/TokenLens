@@ -116,13 +116,20 @@ def build(app, output, *, makeappx=None, **identity):
     for name in FILES:
         if not (app / name).is_file():
             raise ValueError(f'Missing {name}. Extract the complete TokenLens portable ZIP.')
-    expected = {name.split('/')[0] for name in FILES} | {'Quickstart.txt'}
+    expected = {name.split('/')[0] for name in FILES} | {'Quickstart.txt', 'LICENSE.txt'}
     for item in app.iterdir():
         if item.name not in expected:
             raise ValueError(f'Unexpected {item.name}. Use a clean extraction of the portable ZIP.')
     package_version = version(app)
     if package_version != version(ROOT):
         raise ValueError('The portable build version must match this checkout.')
+    license_bytes = (ROOT / 'LICENSE').read_bytes()
+    supplied = app / 'LICENSE.txt'
+    if supplied.exists():
+        if supplied.is_symlink() or not supplied.is_file() or supplied.read_bytes() != license_bytes:
+            raise ValueError('Portable LICENSE.txt must match the checkout LICENSE.')
+    elif package_version != '1.1.0.0':
+        raise ValueError('Missing LICENSE.txt. Extract the complete TokenLens portable ZIP.')
     document = manifest(package_version, **identity)
     makeappx = makeappx or find_makeappx()
     try:
@@ -134,6 +141,9 @@ def build(app, output, *, makeappx=None, **identity):
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp) / 'app'
         shutil.copytree(app, stage, ignore=exclude_portable)
+        # The original v1.1.0 ZIP predates the addition of LICENSE.txt.
+        if not (stage / 'LICENSE.txt').exists():
+            (stage / 'LICENSE.txt').write_bytes(license_bytes)
         (stage / 'AppxManifest.xml').write_bytes(document)
         (stage / 'Assets').mkdir()
         with Image.open(stage / 'TokenLens.ico') as icon:
@@ -142,9 +152,12 @@ def build(app, output, *, makeappx=None, **identity):
         pending = Path(temp) / 'package.msix'
         subprocess.run([makeappx, 'pack', '/d', stage, '/p', pending, '/no'], check=True)
         with zipfile.ZipFile(pending) as package:
+            names = set(package.namelist())
             required = {'AppxManifest.xml', 'AppxBlockMap.xml', *FILES, *(f'Assets/{name}.png' for name in LOGOS)}
-            if not required.issubset(package.namelist()) or 'AppxSignature.p7x' in package.namelist():
+            if not required.issubset(names) or 'AppxSignature.p7x' in names:
                 raise ValueError('Expected a complete, unsigned MSIX package.')
+            if 'LICENSE.txt' not in names or package.read('LICENSE.txt') != license_bytes:
+                raise ValueError('The MSIX must include LICENSE.txt matching the checkout LICENSE.')
             if ET.fromstring(package.read('AppxManifest.xml')).find('{*}Identity').attrib != (
                     ET.fromstring(document).find('{*}Identity').attrib):
                 raise ValueError('Packaged identity does not match the requested identity.')

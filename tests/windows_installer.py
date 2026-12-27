@@ -36,6 +36,11 @@ def registration():
 
 
 def check(setup, home):
+    license_text = (Path(__file__).resolve().parents[1] / 'LICENSE').read_bytes()
+    # CI extracts the matching portable ZIP next to setup before this check.
+    portable = setup.parent / 'TokenLens'
+    if portable.is_dir():
+        assert (portable / 'LICENSE.txt').read_bytes() == license_text
     local = folder(0x1C)
     app = local / 'Programs' / 'TokenLens'
     menu = folder(0x02) / 'TokenLens'
@@ -73,6 +78,7 @@ def check(setup, home):
         assert info['UninstallString'] == f'"{uninstall}"'
         assert info['QuietUninstallString'] == f'"{uninstall}" /S'
         assert (app / 'TokenLens.exe').is_file()
+        assert (app / 'LICENSE.txt').read_bytes() == license_text
         assert (menu / 'TokenLens.lnk').is_file()
         assert (menu / 'TokenLens Tray.lnk').is_file()
         assert not startup.exists()
@@ -91,6 +97,7 @@ def check(setup, home):
         assert startup.is_file()
         run(setup, '/S')
         assert startup.is_file() and registration() == info
+        assert (app / 'LICENSE.txt').read_bytes() == license_text
         assert cache.read_bytes() == original
         assert 'all PASS' in run(cli, 'audit')
         # Exercise the upgraded executables with the portable smoke test's

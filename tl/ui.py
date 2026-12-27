@@ -209,6 +209,7 @@ class DashboardWindow(Adw.ApplicationWindow):
         self.sort = 'Tokens'
         self.offset = 0
         self.loading = self.switching_range = self.closed = False
+        self.active_scan = None
         self.pending = None
         self.retry_scan_at = 0
         self.narrow = self.small = self.tiny = False
@@ -627,7 +628,6 @@ class DashboardWindow(Adw.ApplicationWindow):
         self.next.set_sensitive(bool(self.end))
         self.home_button.set_visible(bool(self.end))
         self._date_title()
-        self._back_to_top()
         self.reload()
 
     def _open_calendar_day(self, day):
@@ -712,6 +712,11 @@ class DashboardWindow(Adw.ApplicationWindow):
             detail = self.data['detail']
             self._set_switching_range(days != detail['days'] or str(end or date.today()) != detail['end'])
         if self.loading:
+            # Repeated shortcuts are covered by the running scan. A full
+            # rescan can still upgrade an incremental one, and cache reads
+            # must still pick up new dates or a tray update.
+            if scan and self.active_scan and (not force or self.active_scan == 'full'):
+                return
             # Coalesce rapid period changes. A completed old query can never
             # paint numbers under a newer range label.
             self.pending = (scan or bool(self.pending and self.pending[0]),
@@ -719,6 +724,7 @@ class DashboardWindow(Adw.ApplicationWindow):
             return
         self.loading = True
         if scan:
+            self.active_scan = 'full' if force else 'incremental'
             self.refresh.set_sensitive(False)
             self.refresh.set_child(Gtk.Spinner(spinning=True))
             self.status.set_child(label('Scanning…', 'status'))
@@ -748,6 +754,7 @@ class DashboardWindow(Adw.ApplicationWindow):
 
     def _loaded(self, data, error, scanned):
         self.loading = False
+        self.active_scan = None
         if scanned and sys.platform == 'win32':
             from .win32 import refresh_tray
             # A failed scanner may leave the cache timestamp unchanged. Limit
@@ -763,6 +770,11 @@ class DashboardWindow(Adw.ApplicationWindow):
         if not self.refresh.get_sensitive():
             self.refresh.set_child(icon('view-refresh'))
             self.refresh.set_sensitive(True)
+        # Commit the page change only with a successful report. A failed
+        # request leaves both the visible rows and their offset intact.
+        reset_page = self.switching_range and self.offset != 0
+        if data and self.switching_range:
+            self._back_to_top()
         self._set_switching_range(False)
         if data:
             new_detail = not self.data or self.data['detail'] != data['detail']
@@ -773,7 +785,7 @@ class DashboardWindow(Adw.ApplicationWindow):
             if self.page == 'Overview':
                 changed = new_detail or first_scan or self.data['generated_at'][:13] != data['generated_at'][:13]
             else:
-                changed = not self.data or self.data['detail']['rows'] != data['detail']['rows']
+                changed = reset_page or not self.data or self.data['detail']['rows'] != data['detail']['rows']
             if new_detail:
                 self.view = None
             self.data = data

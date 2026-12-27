@@ -3,7 +3,7 @@ import os
 import time
 import unittest
 from datetime import date, timedelta
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tests.helpers import TlTest
 
@@ -231,6 +231,31 @@ class TestDashboard(TlTest):
         self.wait(lambda: not self.win.loading)
         self.assertIn('158', self.visible_text())
 
+    def test_paging_tracks_range_changes_with_identical_rows_and_failed_reads(self):
+        today = date.today().isoformat()
+        self.cache.replace_usage('codex', '/fake', {
+            (f'example-{i}', 'gpt-test', today): (i, 0, 0, 0, 0, i, 1)
+            for i in range(100, 215)
+        })
+        self.win.reload()
+        self.wait(lambda: not self.win.loading)
+        self.win._model_sessions(self.win.view['models'][0])
+        self.win.next_page.emit('clicked')
+        self.assertEqual(self.win.page_count.get_text(), '51–100 of 115')
+        with patch('tl.dashboard.load_status', side_effect=RuntimeError('busy')), patch('sys.stderr'):
+            self.win.select_range(7)
+            self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.days, 30)
+        self.assertEqual(self.win.offset, 50)
+        self.assertIn('example-164', self.visible_text(self.win.rows.get_first_child()))
+        self.win.select_range(1)
+        self.wait(lambda: not self.win.loading)
+        self.assertEqual(self.win.page_count.get_text(), '1–50 of 115')
+        self.assertIn('example-214', self.visible_text(self.win.rows.get_first_child()))
+        self.win.next_page.emit('clicked')
+        self.assertEqual(self.win.page_count.get_text(), '51–100 of 115')
+        self.assertIn('example-164', self.visible_text(self.win.rows.get_first_child()))
+
     def test_requested_period_never_exports_the_previous_snapshot(self):
         from threading import Event
         from tl import dashboard
@@ -397,6 +422,34 @@ class TestDashboard(TlTest):
             self.win.reload(scan=True)
             self.wait(lambda: not self.win.loading)
         self.assertFalse(self.win.banner.get_revealed())
+
+    def test_repeated_refresh_during_a_scan_keeps_the_latest_range_and_filter(self):
+        for force in (False, True):
+            with self.subTest(force=force), patch('tl.dashboard.scan', return_value=None) as scan:
+                self.win.reload(scan=True, force=force)
+                self.win.activate_action('win.refresh', None)
+                self.win.select_range(7)
+                self.win.select_agent('codex')
+                self.win.select_range(1)
+                self.win.reload(scan=True, force=force)
+                self.wait(lambda: not self.win.loading)
+                scan.assert_called_once_with(self.cache.path, force=force)
+                self.assertEqual(self.win.data['detail']['days'], 1)
+                self.assertEqual(self.win.view['total'], 113)
+                self.assertTrue(self.win.refresh.get_sensitive())
+
+    def test_full_rescan_upgrades_pending_work_only_once(self):
+        for scanning in (False, True):
+            with self.subTest(scanning=scanning), patch('tl.dashboard.scan', return_value=None) as scan:
+                self.win.reload(scan=scanning)
+                self.win.reload(scan=True, force=True)
+                self.win.reload(scan=True, force=True)
+                self.win.activate_action('win.refresh', None)
+                self.win.select_range(7 if scanning else 1)
+                self.wait(lambda: not self.win.loading)
+                expected = [call(self.cache.path, force=False)] if scanning else []
+                self.assertEqual(scan.call_args_list, [*expected, call(self.cache.path, force=True)])
+                self.assertEqual(self.win.data['detail']['days'], 7 if scanning else 1)
 
     def test_windows_dashboard_scans_only_available_sources_when_due(self):
         from tl.dashboard import SCAN_S

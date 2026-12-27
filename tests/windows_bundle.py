@@ -1,0 +1,143 @@
+"""Run python tests/windows_bundle.py <unpacked folder> with external Windows Python."""
+import ctypes as C
+from ctypes import wintypes as W
+from contextlib import closing
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def wait_for(process, description, probe):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f'{process.args} exited early ({process.returncode})')
+        if result := probe():
+            return result
+        time.sleep(0.2)
+    raise TimeoutError(f'Timed out waiting for {description}')
+
+
+def dashboard_window(thread):
+    # The hidden activation window ignores WM_CLOSE. Close only the actual
+    # GTK window on our own dashboard's UI thread, without synthesizing input.
+    callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    enumerate_windows = api._bind(api.user, 'EnumThreadWindows', W.BOOL, W.DWORD, callback, W.LPARAM)
+    visible = api._bind(api.user, 'IsWindowVisible', W.BOOL, W.HWND)
+    title = api._bind(api.user, 'GetWindowTextW', C.c_int, W.HWND, W.LPWSTR, C.c_int)
+    windows = []
+
+    @callback
+    def inspect(hwnd, _):
+        text = C.create_unicode_buffer(128)
+        if visible(hwnd) and title(hwnd, text, len(text)) and text.value == 'TokenLens':
+            windows.append(hwnd)
+        return True
+
+    enumerate_windows(thread, inspect, 0)
+    assert len(windows) <= 1, 'Multiple visible dashboard windows'
+    return windows[0] if windows else None
+
+
+def check(bundle, home):
+    gui, cli = bundle / 'TokenLens.exe', bundle / 'tokenlens-cli.exe'
+    local = home / 'Local data #1'
+    cache = local / 'TokenLens' / 'tokenlens.db'
+    env = dict(os.environ, LOCALAPPDATA=str(local), TOKENLENS_HOME=str(home))
+    for name in ('TOKENLENS_CACHE', 'CODEX_HOME', 'OPENCODE_DB', 'PYTHONHOME', 'PYTHONPATH'):
+        env.pop(name, None)
+
+    def run(*args):
+        result = subprocess.run(args, cwd=home, env=env, timeout=45,
+                                capture_output=True, encoding='utf-8')
+        if result.returncode:
+            raise AssertionError((args, result.returncode, result.stdout, result.stderr))
+        return result.stdout
+
+    def status():
+        return json.loads(run(cli, 'status', '--json', '--details'))
+
+    def scanned(total):
+        # The asynchronous first scan can still be creating the schema.
+        if cache.is_file():
+            try:
+                with closing(sqlite3.connect(cache.as_uri() + '?mode=ro', uri=True, timeout=0.2)) as db:
+                    return db.execute('SELECT SUM(total) FROM usage').fetchone() == (total,)
+            except sqlite3.OperationalError:
+                return False
+
+    def desktop(role, total):
+        args = [gui] if role == 'dashboard' else [gui, 'tray']
+        process = subprocess.Popen(args, cwd=home, env=env)
+        try:
+            endpoint = wait_for(process, role, lambda: api.find_window(role, cache))
+            pid = W.DWORD()
+            thread = api.user.GetWindowThreadProcessId(endpoint, C.byref(pid))
+            if not thread or pid.value != process.pid:
+                raise AssertionError(f'Unexpected {role} owner')
+            wait_for(process, f'{role} scan ({total} tokens)', lambda: scanned(total))
+            if role == 'dashboard':
+                window = wait_for(process, 'GTK dashboard', lambda: dashboard_window(thread))
+                run(cli, 'dashboard', '--days', '7', '--agent', 'codex')
+                assert dashboard_window(thread) == window
+            else:
+                window = endpoint
+                run(gui, 'tray')
+            assert api.find_window(role, cache) == endpoint
+            if not api.user.PostMessageW(window, api.WM_CLOSE, 0, 0):
+                raise C.WinError(C.get_last_error())
+            code = process.wait(timeout=20)
+            assert code == 0 and not api.find_window(role, cache), (role, code)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+    empty = status()
+    assert not empty['sources'] and not empty['last_scan'] and empty['windows']['days30']['total'] == 0
+    assert not cache.exists(), 'Status must not create the cache'
+    log = home / '.codex' / 'sessions' / 'rollout-1.jsonl'
+    log.parent.mkdir(parents=True)
+    stamp = datetime.now().astimezone().isoformat()
+
+    def append(kind, **payload):
+        record = dict(timestamp=stamp, type=kind, payload=payload)
+        with log.open('ab') as stream:
+            stream.write((json.dumps(record) + '\r\n').encode('utf-8'))
+
+    def usage(inputs, outputs):
+        counters = dict(input_tokens=inputs, output_tokens=outputs, cached_input_tokens=30)
+        append('event_msg', type='token_count', info=dict(total_token_usage=counters))
+
+    append('session_meta', id='bundle-test', model='smoke')
+    usage(100, 10)
+    desktop('dashboard', 110)
+    usage(160, 15)
+    output = run(cli, 'scan')
+    assert '1 resumed' in output and home.name in output, output
+    data = status()
+    assert data['windows']['days30']['total'] == 175 and data['sources'][0]['state'] == 'fresh'
+    row, = data['detail']['rows']
+    assert (row['agent'], row['input'], row['cache_read'], row['output']) == ('codex', 130, 30, 15)
+    assert 'Last 30 days  175' in run(cli, 'dashboard', '--check')
+    usage(220, 20)
+    desktop('tray', 240)
+    assert status()['windows']['days30']['total'] == 240
+    run(cli, 'doctor')
+    run(cli, 'audit')
+    print('Windows CLI, dashboard, tray, single instances and incremental Codex scans passed.')
+
+
+if __name__ == '__main__':
+    if os.name != 'nt' or len(sys.argv) != 2:
+        sys.exit('Run on Windows with the folder containing TokenLens.exe.')
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tl import win32 as api
+    with tempfile.TemporaryDirectory(prefix='TokenLens [測試] # ') as directory:
+        check(Path(sys.argv[1]).resolve(strict=True), Path(directory))

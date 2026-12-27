@@ -3,7 +3,7 @@ import os
 import time
 import unittest
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.helpers import TlTest
 
@@ -55,6 +55,14 @@ class TestDashboard(TlTest):
         self.addCleanup(self.win.close)
         self.win.present()
         self.wait(lambda: self.win.data and not self.win.loading)
+
+    def resize(self, width, height):
+        # GTK's Win32 backend applies a new default size when mapping the window.
+        if os.name == 'nt':
+            self.win.set_visible(False)
+        self.win.set_default_size(width, height)
+        if os.name == 'nt':
+            self.win.present()
 
     def widgets(self, kind, parent=None):
         def walk(widget):
@@ -261,13 +269,13 @@ class TestDashboard(TlTest):
 
     def test_layout_fits_a_narrow_window_and_readable_details(self):
         from gi.repository import Gtk
-        self.win.set_default_size(360, 710)
+        self.resize(360, 710)
         self.wait(lambda: 0 < self.win.get_width() <= 360)
         minimum = self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
         self.assertLessEqual(minimum, 350)
         self.win.select_page('Models')
         self.assertLessEqual(self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0], 350)
-        self.win.set_default_size(1152, 774)
+        self.resize(1152, 774)
         self.wait(lambda: self.win.get_width() > 1040)
         self.win._detail(self.win.view['models'][0])
         self.wait(lambda: self.win.get_visible_dialog() is not None and
@@ -293,7 +301,7 @@ class TestDashboard(TlTest):
             self.win.bars_button.set_active(True)
             self.win.compare_button.set_active(True)
             for width in (550, 360):
-                self.win.set_default_size(width, 710)
+                self.resize(width, 710)
                 self.wait(lambda: width - 20 <= self.win.get_width() <= width)
                 self.assertLessEqual(self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0],
                                      self.win.get_width())
@@ -301,7 +309,7 @@ class TestDashboard(TlTest):
             settings.props.gtk_font_name = font
 
     def test_compact_sort_can_reverse_a_column_missing_from_the_header(self):
-        self.win.set_default_size(360, 710)
+        self.resize(360, 710)
         self.wait(lambda: self.win.tiny)
         self.win.select_page('Models')
         self.win.sort_dropdown.set_selected(4)  # Fresh input
@@ -320,7 +328,7 @@ class TestDashboard(TlTest):
         font = settings.props.gtk_font_name
         self.addCleanup(setattr, settings.props, 'gtk_font_name', font)
         settings.props.gtk_font_name = 'Adwaita Sans 13.75'
-        self.win.set_default_size(360, 710)
+        self.resize(360, 710)
         self.wait(lambda: self.win.tiny and self.win.get_width() <= 360)
         self.win.select_agent('codex')
         self.win._inspect_day(date.today() - timedelta(days=4))
@@ -344,7 +352,7 @@ class TestDashboard(TlTest):
             ('s3', 'gpt-test', today): (n, 0, 0, 0, 0, n, 1),
             ('s3', 'gpt-test', yesterday): (1, 0, 0, 0, 0, 1, 1),
         }, hours={today + 'T00': (n, 1)}, minutes={yesterday + 'T00:00': (1, 1)})
-        self.win.set_default_size(360, 710)
+        self.resize(360, 710)
         self.wait(lambda: self.win.tiny and self.win.get_width() <= 360)
         self.win.select_range(1)
         self.wait(lambda: not self.win.loading and self.win.timeline and self.win.timeline.get_width())
@@ -389,6 +397,54 @@ class TestDashboard(TlTest):
             self.win.reload(scan=True)
             self.wait(lambda: not self.win.loading)
         self.assertFalse(self.win.banner.get_revealed())
+
+    def test_windows_dashboard_scans_only_available_sources_when_due(self):
+        from tl.dashboard import SCAN_S
+        api = Mock()
+        with patch('tl.ui.sys', platform='win32'), patch.dict('sys.modules', {'tl.win32': api}), \
+                patch.object(self.win, 'reload') as reload:
+            for state, age, tray, due in (
+                    ('missing', SCAN_S, False, False), ('fresh', SCAN_S - 1, False, False),
+                    ('fresh', SCAN_S, True, False), ('fresh', SCAN_S, False, True),
+                    ('never scanned', 1, True, False), ('never scanned', 1, False, True)):
+                with self.subTest(state=state, age=age, tray=tray):
+                    reload.reset_mock()
+                    api.tray_running.return_value = tray
+                    self.win.data['last_scan_age_s'] = age
+                    self.win.data['sources'][0]['state'] = state
+                    self.win._loaded(self.win.data, None, False)
+                    if due:
+                        reload.assert_called_once_with(scan=True)
+                    else:
+                        reload.assert_not_called()
+
+    def test_windows_dashboard_waits_a_scan_interval_after_a_failure(self):
+        from tl.dashboard import SCAN_S
+        api = Mock()
+        api.tray_running.return_value = False
+        data = dict(self.win.data, last_scan=None, last_scan_age_s=None)
+        data['sources'][0]['state'] = 'never scanned'
+        with patch('tl.ui.sys', platform='win32'), patch.dict('sys.modules', {'tl.win32': api}), \
+                patch('tl.ui.monotonic', return_value=10) as clock, \
+                patch.object(self.win, 'reload') as reload:
+            self.win._loaded(data, 'Scan failed', True)
+            clock.return_value += SCAN_S - 1
+            self.win._loaded(data, None, False)
+            reload.assert_not_called()
+            clock.return_value += 1
+            self.win._loaded(data, None, False)
+            reload.assert_called_once_with(scan=True)
+
+    def test_windows_scan_notifies_the_tray_even_if_the_range_changed(self):
+        api = Mock()
+        with patch('tl.ui.sys', platform='win32'), patch.dict('sys.modules', {'tl.win32': api}), \
+                patch('tl.dashboard.scan', return_value=None) as scan:
+            self.win.reload(scan=True)
+            self.win.select_range(1)
+            self.wait(lambda: not self.win.loading)
+            scan.assert_called_once_with(self.cache.path, force=False)
+            api.refresh_tray.assert_called_once_with(self.cache.path)
+            self.assertEqual(self.win.data['detail']['days'], 1)
 
     def test_error_loading_a_new_range_restores_the_previous_report(self):
         with patch('tl.dashboard.load_status', side_effect=RuntimeError('unreadable')), patch('sys.stderr'):
@@ -545,7 +601,7 @@ class TestDashboard(TlTest):
     def test_choice_of_appearance_is_remembered(self):
         from gi.repository import Adw
         from tl.ui import preferred_theme
-        with patch.dict(os.environ, XDG_CONFIG_HOME=self.tmp.name):
+        with patch.dict(os.environ, XDG_CONFIG_HOME=self.tmp.name, LOCALAPPDATA=self.tmp.name):
             self.win._choose_theme('Dark')
             self.assertEqual(preferred_theme(), Adw.ColorScheme.FORCE_DARK)
             self.assertTrue(self.win.style.get_dark())

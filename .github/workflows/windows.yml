@@ -1,0 +1,114 @@
+name: Windows
+
+'on':
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Windows tests (Python ${{ matrix.python }})
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install optional chart renderer
+        run: 'python -m pip install --only-binary=:all: Pillow'
+      - run: python -m unittest discover -s tests -t .
+
+  build:
+    name: Build Windows x64 packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Install cross-compiler, installer and GLib tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nsis libglib2.0-bin
+      - name: Build and verify the Windows packages
+        run: |
+          python -c 'import compression.zstd'
+          python install/windows/build.py --output dist
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: TokenLens-windows-x64
+          path: |
+            dist/TokenLens-*-windows-x64.zip
+            dist/TokenLens-*-windows-x64-setup.exe
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  smoke:
+    name: Test the installer, portable dashboard and tray
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: TokenLens-windows-x64
+          path: dist
+      - name: Check the downloaded version and checksums before extraction
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+          import runpy
+          import sys
+          import zipfile
+
+          dist = Path('dist').resolve()
+          version = runpy.run_path('tl/__init__.py')['__version__']
+          stem = f'TokenLens-{version}-windows-x64'
+          archive, setup = dist / (stem + '.zip'), dist / (stem + '-setup.exe')
+          if set(dist.iterdir()) != {archive, setup, dist / 'SHA256SUMS'}:
+              sys.exit(f'Expected only {stem} packages and SHA256SUMS in {dist}')
+          expected = (dist / 'SHA256SUMS').read_text(encoding='ascii').splitlines()
+          actual = []
+          for path in (archive, setup):
+              with path.open('rb') as stream:
+                  digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+              actual.append(f'{digest}  {path.name}')
+          if sorted(actual) != sorted(expected):
+              sys.exit('Windows package checksums do not match SHA256SUMS')
+
+          with zipfile.ZipFile(archive) as bundle:
+              bundle.extractall(dist)
+      - name: Test installation, locked files, upgrade and removal
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          setup, = Path('dist').resolve().glob('TokenLens-*-windows-x64-setup.exe')
+          subprocess.run([sys.executable, 'tests/windows_installer.py', setup], check=True)
+      - name: Test the portable dashboard, tray and Codex scans
+        run: python tests/windows_bundle.py dist/TokenLens

@@ -14,14 +14,29 @@ from .report import selected_rows, summarize, usage_totals
 
 ROOT = Path(__file__).resolve().parent.parent
 REFRESH_S = 60
+SCAN_S = 180
+
+
+def cli_command(*args):
+    """Use the matching launcher for installed builds and Python in a checkout."""
+    if sys.platform == 'win32':
+        program = 'TokenLens.exe' if args and args[0] in ('dashboard', 'tray') else 'tokenlens-cli.exe'
+        if (ROOT / program).is_file():
+            return [str(ROOT / program), *args]
+    return [sys.executable, '-m', 'tl.cli', *args]
 
 
 def _cli(*args, db_path=None, timeout=30):
     env = os.environ.copy()
     if db_path:
         env['TOKENLENS_CACHE'] = os.fspath(db_path)
-    return subprocess.run([sys.executable, '-m', 'tl.cli', *args], cwd=ROOT,
-                          env=env, capture_output=True, text=True, timeout=timeout)
+    options = {}
+    if sys.platform == 'win32':
+        from .discover import resolve_windows_paths
+        resolve_windows_paths(env)
+        options.update(creationflags=subprocess.CREATE_NO_WINDOW, encoding='utf-8')
+    return subprocess.run(cli_command(*args), cwd=ROOT, env=env,
+                          capture_output=True, text=True, timeout=timeout, **options)
 
 
 def load_status(db_path=None, *, days=30, end=None, compact=False):
@@ -159,14 +174,26 @@ def audit(db_path=None):
 
 
 def run(db_path=None, *, days=None, agent=None):
+    if sys.platform == 'win32':
+        from .win32 import activate_dashboard
+        # Reopening a window should not start another copy of GTK. The
+        # instance guard in launch() also handles simultaneous first launches.
+        if activate_dashboard(days, agent, db_path):
+            return 0
     # This window draws static 2D charts. Avoid initializing a GPU pipeline
     # by default, especially on software-rendered desktops. GTK reads this
     # setting at startup, so set it before importing the UI.
     os.environ.setdefault('GSK_RENDERER', 'cairo')
+    if sys.platform == 'win32' and os.environ['GSK_RENDERER'] == 'cairo':
+        os.environ.setdefault('GDK_DISABLE', 'gl,vulkan,d3d11,d3d12')
     system = '/usr/bin/python3'
     try:
         from .ui import launch
     except (ImportError, ValueError) as exc:
+        if sys.platform == 'win32':
+            print('Use the Windows TokenLens package or install GTK, libadwaita, PyGObject '
+                  f'and Pycairo in MSYS2 UCRT64 ({exc})', file=sys.stderr)
+            return 1
         if os.path.exists(system) and not os.path.samefile(sys.executable, system):
             arguments = [system, str(ROOT / 'tokenlens'), 'dashboard']
             if days:

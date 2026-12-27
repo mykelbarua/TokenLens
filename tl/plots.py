@@ -252,7 +252,7 @@ class Activity(InteractiveChart):
             desc = 'Daily activity. Use the arrow keys to inspect days and Enter to open a day.'
         else:
             day = self.days[self.selected]
-            desc = f'{day:%a, %b %-d} · {self.values[self.selected]:,} tokens'
+            desc = f'{day:%a, %b} {day.day} · {self.values[self.selected]:,} tokens'
         self.update_property([Gtk.AccessibleProperty.LABEL], [desc])
         self.set_tooltip_text(desc)
 
@@ -351,7 +351,7 @@ def point_label(key, full=False):
         hour = int(key[-2:])
         return f'{hour:02}:00 – {(hour + 1) % 24:02}:00' if full else f'{hour:02}:00'
     d = date.fromisoformat(key)
-    return d.strftime('%a, %b %-d' if full else '%b %-d')
+    return f'{d:%a, %b} {d.day}' if full else f'{d:%b} {d.day}'
 
 
 class Timeline(InteractiveChart):

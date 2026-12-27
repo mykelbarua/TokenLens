@@ -14,17 +14,22 @@ from .report import AGENT_NAMES, daily_series, details, model_label as _model_la
 MARKS = {"scanned": "ok  ", "skipped": "skip", "missing": "MISS",
          "schema-error": "ERR ", "busy": "BUSY"}
 
-# Path of the CLI entry script (for Argos "run scan" menu action).
-SCAN_CMD = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tokenlens")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCAN_CMD = os.path.join(ROOT, 'tokenlens')  # absolute path for Argos
+CLI_NAME = 'tokenlens'
+if sys.platform == 'win32':
+    CLI_NAME = (r'.\tokenlens-cli.exe' if os.path.isfile(os.path.join(ROOT, 'tokenlens-cli.exe'))
+                else 'python -m tl.cli')
 
 STALE_AFTER_S = 360  # a cache older than 6 minutes is marked stale
 
 
 def cache_path():
-    return os.environ.get("TOKENLENS_CACHE") or os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        ".cache", "tokenlens.db")
+    if override := os.getenv('TOKENLENS_CACHE'):
+        return override
+    if sys.platform == 'win32':
+        return os.path.join(discover.windows_data_dir(), 'tokenlens.db')
+    return os.path.join(ROOT, '.cache', 'tokenlens.db')
 
 
 def _short(path):
@@ -47,7 +52,7 @@ def _source_states(cache):
     database is ever opened here (status must stay cache-only).
     """
     out = []
-    sources = discover.all_sources()
+    sources, unavailable = cache.match_sources(discover.all_sources())
     for agent, path in sources:
         row = cache.source_state(agent, path)
         try:
@@ -66,7 +71,7 @@ def _source_states(cache):
         out.append((agent, path, state, row))
     # A removed volume, profile or Codex directory shouldn't silently appear
     # as fresh usage. Keep its last good snapshot and call out the missing path.
-    for agent, path in cache.unavailable(sources):
+    for agent, path in unavailable:
         out.append((agent, path, 'missing', cache.source_state(agent, path)))
     return out
 
@@ -131,7 +136,7 @@ def cmd_doctor(args):
     from .codex import inventory
     from .collectors import check_schema
     cache = Cache(cache_path(), readonly=True)
-    sources = discover.all_sources()
+    sources, unavailable = cache.match_sources(discover.all_sources())
     results = []
     for agent, path in sources:
         changed = False
@@ -167,7 +172,6 @@ def cmd_doctor(args):
                      f" ({row[3]} rows) · fresh")
         results.append((agent, path, ok, detail, counts, cinfo))
     n_ok = sum(1 for r in results if r[2])
-    unavailable = cache.unavailable(sources)
     missing = discover.expected_but_missing()
 
     print(f"TokenLens doctor — {_stamp(time.time())}")
@@ -193,9 +197,9 @@ def cmd_doctor(args):
 
 def cmd_scan(args):
     cache = Cache(cache_path())
-    sources = discover.all_sources()
+    sources, unavailable = cache.match_sources(discover.all_sources())
     if not sources:
-        print("no usage sources found — check paths with: tokenlens doctor")
+        print(f"no usage sources found — check paths with {CLI_NAME} doctor")
         cache.close()
         return 1
     t0 = time.time()
@@ -203,7 +207,7 @@ def cmd_scan(args):
     print(f"scanning {len(sources)} source(s)"
           + (" [force]" if args.force else "") + "…")
     counts = {k: 0 for k in MARKS}
-    for agent, path in cache.unavailable(sources):
+    for agent, path in unavailable:
         counts['missing'] += 1
         print(f'[MISS] {agent:<9} {_short(path)} — unavailable, kept cached history')
     for agent, path in sources:
@@ -237,11 +241,11 @@ def cmd_today(args):
     if stale:
         bits = ", ".join(f"{a}:{_short(os.path.basename(p))} {w}"
                          for a, p, w in stale)
-        print(f"cache: STALE ({bits}) — run: tokenlens scan")
+        print(f"cache: STALE ({bits}) — run {CLI_NAME} scan")
     elif ls:
         print(f"cache: fresh — last scan {_stamp(ls)}")
     else:
-        print("cache: empty — run: tokenlens scan")
+        print(f"cache: empty — run {CLI_NAME} scan")
     print()
     if not agents:
         print(f"no usage recorded for {day}")
@@ -274,10 +278,10 @@ def cmd_sessions(args):
           f" (cache through {_stamp(ls, '%Y-%m-%d %H:%M')})")
     stale = _staleness(cache)
     if stale:
-        print("cache: STALE — run: tokenlens scan")
+        print(f"cache: STALE — run {CLI_NAME} scan")
     print()
     if not rows:
-        print("no sessions in cache — run: tokenlens scan")
+        print(f"no sessions in cache — run {CLI_NAME} scan")
         cache.close()
         return 0
     print(f"{'#':>2}  {'agent':<9} {'session':<18} {'model':<24}"
@@ -721,13 +725,13 @@ def read_status(cache, *, mode='json', days=30, end=None, include_details=True):
     print(f"  last scan: {_stamp(last_scan) if last_scan else 'never'}"
           f" ({_age_text(last_scan)})")
     if stale:
-        print(f"  fix: {SCAN_CMD} scan")
+        print(f"  Run {CLI_NAME if sys.platform == 'win32' else SCAN_CMD} scan")
 
 
 def _parse_args(argv):
     import argparse
     p = argparse.ArgumentParser(
-        prog="tokenlens",
+        prog=CLI_NAME,
         description="Lean local token accounting for Codex, Hermes, OpenCode and"
                     " ZCode. Read-only against agent databases; no network;"
                     " no dollar costs.")
@@ -767,6 +771,8 @@ def _parse_args(argv):
                     help='open the current day, week or 30-day overview')
     pd.add_argument('--agent', choices=tuple(AGENT_NAMES),
                     help='open the overview filtered to this agent')
+    if sys.platform == 'win32':
+        sub.add_parser('tray', help='show usage in the Windows notification area')
     sub.add_parser("audit", help="cross-check cache sums vs independent SQL")
     args = p.parse_args(argv)
     if args.cmd == 'status':
@@ -778,6 +784,13 @@ def _parse_args(argv):
 
 
 def main(argv=None):
+    # Windows pipes default to the system code page. Preserve source names
+    # and chart glyphs in redirects and in the dashboard's scan subprocess.
+    if sys.platform == 'win32':
+        discover.resolve_windows_paths(os.environ)
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure') and not stream.isatty() and stream.encoding != 'utf-8':
+                stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     argv = sys.argv[1:] if argv is None else argv
     # Argos launches this exact command every minute and on every menu open.
     # Keep the parser and its help machinery out of that short-lived process.
@@ -793,6 +806,9 @@ def main(argv=None):
 
 
 def _dispatch(args):
+    if args.cmd == 'tray':
+        from .wintray import run
+        return run()
     if args.cmd == "dashboard":
         from . import dashboard
         if args.check:

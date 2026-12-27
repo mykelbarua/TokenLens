@@ -1,0 +1,25 @@
+TokenLens for Windows
+
+Open TokenLens.exe to view your local usage. Keep the entire folder together.
+The dashboard looks for changes while open. Press Ctrl+I to see which sources
+were found or Ctrl+R to scan now.
+
+For background scans, open the dashboard menu and choose Start system tray.
+Right-click the tray icon to check totals, scan or quit. With the dashboard
+and tray closed, TokenLens schedules no further scans.
+
+Missing Codex activity?
+
+TokenLens reads token counts from the sessions and archived_sessions folders
+in %USERPROFILE%\.codex. If you use another folder, set CODEX_HOME to the
+folder containing those directories and restart the dashboard and tray.
+Only local sessions with recorded token counts contribute to the totals.
+
+For diagnostics, open PowerShell in this folder and run
+
+    .\tokenlens-cli.exe doctor
+    .\tokenlens-cli.exe scan
+    .\tokenlens-cli.exe dashboard --check
+
+TokenLens stores usage history and appearance settings in
+%LOCALAPPDATA%\TokenLens. Removing the program keeps these files.

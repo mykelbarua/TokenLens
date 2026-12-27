@@ -1,6 +1,7 @@
 """Discovery tests: fake HOME trees, found + missing reporting."""
 import os
 import unittest
+from unittest.mock import patch
 
 from tl import discover
 
@@ -59,6 +60,30 @@ class TestDiscover(unittest.TestCase):
         self.touch(".hermes/profiles/.deleted/state.db")
         dbs = discover.hermes_dbs(self.home)
         self.assertEqual(len(dbs), 1)
+
+    def test_home_with_brackets_is_literal(self):
+        self.home = os.path.join(self.home, 'A [東京] #3')
+        self.touch('.hermes/profiles/test/state.db')
+        self.touch('.local/share/opencode/history.db')
+        self.assertEqual([a for a, _ in discover.all_sources(self.home)], ['hermes', 'opencode'])
+        missing = discover.expected_but_missing(self.home)
+        self.assertFalse(any('no profile DBs' in reason for _, _, reason in missing))
+        self.assertEqual(sum(agent == 'opencode' for agent, *_ in missing), 1)
+
+    def test_opencode_db_override_and_home_isolation(self):
+        custom = os.path.normpath(self.touch('other/custom.sqlite'))
+        standard = os.path.normpath(self.touch('.local/share/opencode/opencode.db'))
+        with patch.dict(os.environ, OPENCODE_DB=custom, TOKENLENS_HOME=''), \
+                patch('os.path.expanduser', return_value=self.home):
+            self.assertEqual(discover.opencode_dbs(), [custom])
+            self.assertFalse(any(a == 'opencode' for a, *_ in discover.expected_but_missing()))
+            self.assertEqual(discover.opencode_dbs(self.home), [standard])
+            os.environ['OPENCODE_DB'] = 'opencode.db'
+            self.assertEqual(discover.opencode_dbs(), [standard])
+            os.environ['OPENCODE_DB'] = ':memory:'
+            self.assertEqual(discover.opencode_dbs(), [])
+            os.environ['TOKENLENS_HOME'] = self.home
+            self.assertEqual(discover.opencode_dbs(), [standard])
 
 
 if __name__ == "__main__":

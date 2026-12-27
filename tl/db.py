@@ -5,15 +5,22 @@ Hermes gateway (WAL) is never blocked or disturbed.
 """
 import os
 import sqlite3
+import sys
 
 BUSY_TIMEOUT_MS = 2000
 
 
 def readonly_uri(path):
-    # Path.as_uri() imports the HTTP and TLS stack on some Python versions.
-    # Only escape a local POSIX path for SQLite, including literal ? and #.
+    """Escape literal %, ? and # without treating a UNC host as URI authority."""
     from urllib.parse import quote_from_bytes
-    return 'file:' + quote_from_bytes(os.fsencode(os.path.abspath(path))) + '?mode=ro'
+    path = os.path.abspath(path)
+    if sys.platform == 'win32':
+        # SQLite expects /C:/... or //host/share/... after the empty authority.
+        path = os.fsdecode(path).replace('\\', '/')
+        if not path.startswith('/'):
+            path = '/' + path
+        return 'file://' + quote_from_bytes(path.encode('utf-8'), safe='/:') + '?mode=ro'
+    return 'file:' + quote_from_bytes(os.fsencode(path)) + '?mode=ro'
 
 
 def ro_open(path):

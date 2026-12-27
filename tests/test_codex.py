@@ -3,6 +3,7 @@ import io
 import json
 import os
 import time
+import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -199,6 +200,20 @@ class TestCodex(TlTest):
         self.assertEqual(self.usage('codex'), [])
         self.assertNotIn('codex', self.cache.agent_activity())
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows path aliases')
+    def test_different_windows_path_spelling_does_not_duplicate_history(self):
+        self.write(meta('s1'), count(counters(100, 10)))
+        self.cli('scan')
+        alternate = self.home.with_name('HOME')
+        if not alternate.is_dir():
+            self.skipTest('Case-sensitive volume')
+        with patch.dict(os.environ, TOKENLENS_HOME=str(alternate)):
+            self.cli('scan')
+            report = json.loads(self.cli('status', '--json'))
+        self.assertEqual([row['state'] for row in report['sources']], ['fresh'])
+        self.assertEqual(report['total'], 110)
+        self.assertEqual(self.cache.con.execute('SELECT COUNT(*) FROM codex_files').fetchone(), (1,))
+
     def test_custom_home_and_status_never_reads_logs(self):
         root = self.home / 'custom codex'
         logs = root / 'archived_sessions'
@@ -246,6 +261,23 @@ class TestCodex(TlTest):
         self.assertIn('0 resumed', self.cli('scan', '--force'))
         self.assertEqual(updated, self.snapshot())
         self.assertNotIn('private message', '\n'.join(self.cache.con.iterdump()))
+
+    def test_resume_without_pread_handles_crlf_and_keeps_the_stream_position(self):
+        from tl import codex
+        self.write(meta('s1'), model('gpt-test'), b' ' * 12000 + b'\r\n', count(counters(10, 2)))
+        self.path1.write_bytes(self.path1.read_bytes().replace(b'}\n', b'}\r\n'))
+        size = self.path1.stat().st_size
+        with self.path1.open('rb') as stream:
+            stream.read(17)
+            expected = codex._boundary(stream, size)
+            with patch.object(os, 'pread', None, create=True):
+                self.assertEqual(codex._boundary(stream, size), expected)
+                self.assertEqual(stream.tell(), 17)
+                self.assertEqual(stream.read(), self.path1.read_bytes()[17:])
+                self.cli('scan')
+                self.write(count(counters(18, 4)))
+                self.assertIn('1 resumed', self.cli('scan'))
+        self.assertEqual(self.usage('codex')[0][8:], (22, 2))
 
     def test_rewritten_and_truncated_files_replace_old_usage(self):
         self.write(meta('s1'), model('a'), count(counters(100, 5)))

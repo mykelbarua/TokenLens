@@ -8,6 +8,7 @@ import weakref
 from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -34,6 +35,9 @@ END = Gtk.Align.END
 
 
 def _theme_file():
+    if sys.platform == 'win32':
+        from .discover import windows_data_dir
+        return Path(windows_data_dir()) / 'appearance'
     config = os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config'
     return Path(config) / 'tokenlens' / 'appearance'
 
@@ -157,14 +161,16 @@ def when_scanned(data):
 
 def range_label(start, end):
     if start == end:
-        return end.strftime('%a, %b %-d, %Y')
-    a = start.strftime('%b %-d, %Y' if start.year != end.year else '%b %-d')
-    b = end.strftime('%b %-d, %Y' if start.month != end.month else '%-d, %Y')
-    return f'{a} – {b}'
+        return f'{end:%a, %b} {end.day}, {end.year}'
+    a = f'{start:%b} {start.day}'
+    if start.year != end.year:
+        a += f', {start.year}'
+    b = f'{end:%b} {end.day}' if start.month != end.month else str(end.day)
+    return f'{a} – {b}, {end.year}'
 
 
 def short_date(day):
-    return date.fromisoformat(day).strftime('%b %-d')
+    return point_label(day)
 
 
 def generated(row):
@@ -204,6 +210,7 @@ class DashboardWindow(Adw.ApplicationWindow):
         self.offset = 0
         self.loading = self.switching_range = self.closed = False
         self.pending = None
+        self.retry_scan_at = 0
         self.narrow = self.small = self.tiny = False
         self.stacked = self.comparing = False
         self.timeline = self.legend = None
@@ -434,6 +441,9 @@ class DashboardWindow(Adw.ApplicationWindow):
         ):
             line = box(icon(sym), label(text, hexpand=True), label(shortcut, 'muted', 'caption'), gap=10)
             content.append(button(line, lambda fn=fn: (pop.popdown(), fn()), None, 'option'))
+        if sys.platform == 'win32':
+            line = box(icon('preferences-system-notifications'), label('Start system tray'), gap=10)
+            content.append(button(line, lambda: (pop.popdown(), self._start_tray()), None, 'option'))
         content.append(rule())
         themes = box(gap=4, homogeneous=True, classes=['period'], margin_top=6)
         for text, mode in THEMES.items():
@@ -445,6 +455,19 @@ class DashboardWindow(Adw.ApplicationWindow):
             themes.append(option)
         content.append(themes)
         return pop
+
+    def _start_tray(self):
+        from .win32 import tray_running
+        if tray_running(self.db_path):
+            self.notify_user('TokenLens is already in the system tray.')
+            return
+        try:
+            subprocess.Popen(dashboard.cli_command('tray'), cwd=dashboard.ROOT,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError:
+            self.notify_user('Could not start the system tray.')
+        else:
+            self.notify_user('Starting TokenLens in the system tray')
 
     def _layout(self, level):
         self.narrow, self.small, self.tiny = level >= 1, level >= 2, level >= 3
@@ -545,8 +568,8 @@ class DashboardWindow(Adw.ApplicationWindow):
             if start == end:
                 title = short_date(str(end))
             else:
-                last = end.strftime('%-d' if end.month == start.month else '%b %-d')
-                title = f'{start:%b %-d}–{last}'
+                last = str(end.day) if end.month == start.month else short_date(str(end))
+                title = f'{start:%b} {start.day}–{last}'
         else:
             title = text.removesuffix(f', {end.year}') if start.year == end.year == date.today().year else text
         content = box(label(title, clip=True), gap=8)
@@ -712,8 +735,25 @@ class DashboardWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._loaded, data, error, scan)
         threading.Thread(target=read, daemon=True).start()
 
+    def _scan_due(self, data):
+        if not any(s['state'] != 'missing' for s in data['sources']):
+            return False
+        if sys.platform != 'win32':
+            return not data['last_scan']
+        # Windows has no systemd timer. Only take over when the tray is off.
+        from .win32 import tray_running
+        due = (not data['last_scan'] or data['last_scan_age_s'] >= dashboard.SCAN_S
+               or any(s['state'] == 'never scanned' for s in data['sources']))
+        return due and monotonic() >= self.retry_scan_at and not tray_running(self.db_path)
+
     def _loaded(self, data, error, scanned):
         self.loading = False
+        if scanned and sys.platform == 'win32':
+            from .win32 import refresh_tray
+            # A failed scanner may leave the cache timestamp unchanged. Limit
+            # automatic retries even if another range supersedes this report.
+            self.retry_scan_at = monotonic() + dashboard.SCAN_S if error else 0
+            refresh_tray(self.db_path)
         if self.closed:
             return False
         if self.pending:
@@ -744,7 +784,7 @@ class DashboardWindow(Adw.ApplicationWindow):
             elif new_detail or new_calendar or first_scan:
                 self._summarize()
                 self._update_sidebar()
-            if not scanned and not data['last_scan'] and data['sources']:
+            if not scanned and self._scan_due(data):
                 self.reload(scan=True)
                 return False
             if scanned and not error:
@@ -1344,7 +1384,7 @@ class DashboardWindow(Adw.ApplicationWindow):
             if not rows:
                 group.append(label('No local source found', 'muted'))
             for source in rows:
-                path = source['path'].replace(os.path.expanduser('~') + '/', '~/')
+                path = source['path'].replace(os.path.expanduser('~') + os.sep, '~' + os.sep, 1)
                 state = source['state']
                 text = {'fresh': 'Scanned', 'changed': 'New activity since scan', 'never scanned': 'Ready to scan',
                         'missing': 'Missing'}.get(state, state.capitalize())
@@ -1408,19 +1448,15 @@ def launch(db_path=None, *, days=None, agent=None):
     GLib.set_prgname('tokenlens')
     GLib.set_application_name('TokenLens')
     Gtk.Window.set_default_icon_name('tokenlens')
-    app = Adw.Application(application_id='io.github.sauucee.TokenLens',
-                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    flags = (Gio.ApplicationFlags.NON_UNIQUE if sys.platform == 'win32'
+             else Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    app = Adw.Application(application_id='io.github.sauucee.TokenLens', flags=flags)
 
-    def command_line(application, command):
-        # GApplication forwards panel launches to the original process. A
-        # plain activation just raises the current page and keeps its filters.
-        args = command.get_arguments()[1:]
-        if len(args) != 2 or args[0] not in ('0', '1', '7', '30') or args[1] not in ('', *AGENT_NAMES):
-            return 2
-        period, selected = int(args[0]), args[1] or None
-        window = application.get_active_window()
+    def present(period, selected):
+        # A plain activation keeps the current page and its filters.
+        window = app.get_active_window()
         if not window:
-            window = DashboardWindow(application, db_path, days=period or 30, agent=selected)
+            window = DashboardWindow(app, db_path, days=period or 30, agent=selected)
         elif period or selected:
             if dialog := window.get_visible_dialog():
                 dialog.close()
@@ -1433,6 +1469,38 @@ def launch(db_path=None, *, days=None, agent=None):
         else:
             window.reload()
         window.present()
+        return False
+
+    if sys.platform == 'win32':
+        from .win32 import dashboard_instance
+
+        def readable_font(_):
+            # GTK can inherit an 8 pt menu font on Windows. Preserve larger
+            # accessibility settings and allow GTK to scale with monitor DPI.
+            settings = Gtk.Settings.get_default()
+            font = Pango.FontDescription.from_string(settings.props.gtk_font_name)
+            if not font.get_size_is_absolute() and font.get_size() < 10.5 * Pango.SCALE:
+                font.set_size(round(10.5 * Pango.SCALE))
+                settings.props.gtk_font_name = font.to_string()
+
+        def refresh():
+            if window := app.get_active_window():
+                window.reload()
+
+        app.connect('startup', readable_font)
+        app.connect('activate', lambda _: present(days, agent))
+        # Win32 forwards only the selected range and agent. Defer work until
+        # GTK can safely handle it outside the native window procedure.
+        with dashboard_instance(lambda d, a: GLib.idle_add(present, d, a),
+                                lambda: GLib.idle_add(refresh), db_path=db_path,
+                                days=days, agent=agent) as primary:
+            return app.run(['tokenlens']) if primary else 0
+
+    def command_line(application, command):
+        args = command.get_arguments()[1:]
+        if len(args) != 2 or args[0] not in ('0', '1', '7', '30') or args[1] not in ('', *AGENT_NAMES):
+            return 2
+        present(int(args[0]), args[1] or None)
         return 0
 
     app.connect('command-line', command_line)

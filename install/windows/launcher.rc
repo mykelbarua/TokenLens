@@ -1,0 +1,25 @@
+#include <windows.h>
+#define TEXT_VALUE_(value) #value
+#define TEXT_VALUE(value) TEXT_VALUE_(value)
+1 RT_MANIFEST "launcher.manifest"
+1 ICON "TokenLens.ico"
+1 VERSIONINFO
+FILEVERSION VERSION_TUPLE
+PRODUCTVERSION VERSION_TUPLE
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "TokenLens"
+      VALUE "ProductName", "TokenLens"
+      VALUE "FileVersion", TEXT_VALUE(VERSION_STRING)
+      VALUE "ProductVersion", TEXT_VALUE(VERSION_STRING)
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

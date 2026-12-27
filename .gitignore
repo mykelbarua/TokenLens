@@ -12,6 +12,7 @@
 
 # caches and runtime state
 .cache/
+/dist/
 __pycache__/
 *.pyc
 *.status

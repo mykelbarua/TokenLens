@@ -73,7 +73,7 @@ assert main(['status', '--argos']) == 0
 unused = {'tl.codex', 'tl.collectors', 'tl.dashboard', 'tl.icons', 'tl.ui', 'gi', 'PIL'}
 assert not unused.intersection(sys.modules), unused.intersection(sys.modules)
 '''
-        result = subprocess.run([sys.executable, '-c', code], text=True, capture_output=True,
+        result = subprocess.run([sys.executable, '-c', code], encoding='utf-8', capture_output=True,
                                 cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('iconName=tokenlens-codex', result.stdout)

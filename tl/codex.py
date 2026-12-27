@@ -54,6 +54,20 @@ def inventory(root):
     return files, INVENTORY_VERSION + digest.hexdigest()
 
 
+def _sample(fd, size, offset):
+    """Read a fingerprint sample without disturbing a buffered rollout reader."""
+    if pread := getattr(os, 'pread', None):
+        return pread(fd, size, offset)
+    # Windows has no pread. Only this scanner owns the descriptor. Restore
+    # its raw offset so the reader keeps its buffer without extra read-ahead.
+    position = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, size)
+    finally:
+        os.lseek(fd, position, os.SEEK_SET)
+
+
 def _boundary(stream, size):
     """Verify file identity and sample both ends of the old prefix on append.
 
@@ -66,13 +80,13 @@ def _boundary(stream, size):
     st = os.fstat(fd)
     if st.st_size < size:
         raise OSError('Codex rollout shortened during scan')
-    tail = os.pread(fd, min(size, 4096), max(0, size - 4096))
+    tail = _sample(fd, min(size, 4096), max(0, size - 4096))
     if not tail.endswith(b'\n'):
         return None
     digest = hashlib.blake2b(digest_size=16)
     digest.update(f'{st.st_dev}:{st.st_ino}:{size}:'.encode())
     if size > 4096:
-        digest.update(os.pread(fd, 4096, 0))
+        digest.update(_sample(fd, 4096, 0))
     digest.update(tail)
     return digest.hexdigest()
 

@@ -69,7 +69,7 @@ if __name__ == "__main__":
 
 class TestScanIntegrity(TlTest):
     def test_wal_only_write_is_detected(self):
-        p = oc_db(self.path('source #1?.db'))
+        p = oc_db(self.path('source #1 東京.db' if os.name == 'nt' else 'source #1?.db'))
         writer = sqlite3.connect(p)
         self.addCleanup(writer.close)
         writer.execute('PRAGMA journal_mode=WAL')
@@ -124,7 +124,7 @@ class TestScanIntegrity(TlTest):
 
     def test_v2_upgrade_preserves_codex_rollups_and_allows_old_files_to_remain_unchanged(self):
         from tl.cache import Cache
-        path = self.path('legacy 100% #?.db')
+        path = self.path('legacy 100% #ü.db' if os.name == 'nt' else 'legacy 100% #?.db')
         old = Cache(path)
         old.replace_usage('codex', '/log', {('abc', 'm', '2026-01-02'): (10, 2, 0, 0, 1, 12, 1)})
         old.con.execute('ALTER TABLE codex_files DROP COLUMN checkpoint')

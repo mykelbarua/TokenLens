@@ -1,8 +1,21 @@
 # TokenLens
 
-TokenLens shows how many tokens Codex, Hermes, OpenCode and ZCode used on this computer. The desktop dashboard and GNOME panel read the same local SQLite cache. No account sign-in or API key is needed.
+TokenLens shows how many tokens Codex, Hermes, OpenCode and ZCode used on this computer. The dashboard, Windows tray, GNOME panel and CLI read the same local SQLite cache. No account sign-in or API key is needed.
 
 ## Get started
+
+### Windows 10 and 11 (x64)
+
+The [Windows build](.github/workflows/windows.yml) produces an installer and a portable ZIP. Both include Python and GTK. Choose the **TokenLens-windows-x64** artifact from a successful Windows workflow run and extract the outer download. These packages are unsigned. Use a trusted build and [check the SHA-256 hashes](install/windows/README.md#verify-the-packages) before opening either package.
+
+- **Install for your account** by running `TokenLens-1.1.0-windows-x64-setup.exe`. Open **TokenLens** from Start. **Start tray at sign-in** is optional and off by default.
+- **Run without installing** by extracting `TokenLens-1.1.0-windows-x64.zip`. Keep the entire `TokenLens` folder together and open `TokenLens.exe`.
+
+Open **Data sources** (Ctrl+I) to see which logs TokenLens found. The dashboard scans while open. To keep scanning every three minutes after you close it, choose **Start system tray** from the dashboard menu. Right-click the tray icon for usage by agent, **Scan now** or **Quit tray**.
+
+See the [Windows guide](install/windows/README.md) for PowerShell commands, missing Codex usage, updates, removal and building from source.
+
+### Linux
 
 Run these commands from the checkout with Python 3.11 or newer.
 
@@ -26,7 +39,7 @@ A session that uses multiple models counts once per agent. Sessions with no reco
 
 Session details show the full ID and the recorded activity count. Codex and ZCode count requests, Hermes counts ledger batches and OpenCode counts updates observed by TokenLens. These units differ across agents. When only one model is active, Overview shows its busiest sessions.
 
-**Copy summary** and **Export CSV** use the selected dates, agent and exact model filter. Each CSV row represents a session and model, including the full session ID. Search text only narrows the on-screen list. Choose System, Light or Dark from the menu to save the appearance under tokenlens/appearance in the user configuration directory.
+**Copy summary** and **Export CSV** use the selected dates, agent and exact model filter. Each CSV row represents a session and model, including the full session ID. Search text only narrows the on-screen list. Choose System, Light or Dark from the menu. TokenLens saves this preference in `tokenlens/appearance` under the Linux user configuration directory or in `%LOCALAPPDATA%\TokenLens\appearance` on Windows.
 
 **Data sources** shows the paths, scan results and any errors. Select **Scan now** to collect changes immediately. **Full rescan** checks every source again while retaining OpenCode’s cumulative baselines.
 
@@ -67,6 +80,8 @@ The scanner and panel command exit after each run. The scheduled scanner runs at
 
 ## What the counts mean
 
+On Windows, `~` means `%USERPROFILE%`. A custom `CODEX_HOME` points to the folder containing `sessions` or `archived_sessions`. Set `OPENCODE_DB` to select a specific OpenCode database.
+
 | Agent | Local source | Accounting |
 | --- | --- | --- |
 | Codex | ~/.codex/sessions and ~/.codex/archived_sessions, or CODEX_HOME | Count new usage in token_count snapshots. Cache reads and writes belong to input. Reasoning belongs to output. |
@@ -80,9 +95,11 @@ Codex usage reflects available local rollout records. Remote-only work, deleted 
 
 TokenLens skips unchanged Codex files and normally reads just the added records in growing logs. It saves the last counters, model, file size and a fingerprint to resume. If you manually edit earlier lines inside a log, use **Full rescan** to rebuild its history. The doctor command checks file metadata, while normal panel and dashboard refreshes leave the rollout directories alone.
 
-Agent databases are opened read-only. TokenLens stores counters, local times, source paths, session IDs and model names in .cache/tokenlens.db beside the program. It does not save conversations or tool output. TOKENLENS_CACHE selects another cache. TOKENLENS_HOME selects an isolated source home and takes precedence over CODEX_HOME. Use a separate cache when testing with another home.
+Agent databases are opened read-only. TokenLens stores counters, local times, source paths, session IDs and model names. It does not save conversations or tool output. Linux uses `.cache/tokenlens.db` beside the program. On Windows, both packages use `%LOCALAPPDATA%\TokenLens\tokenlens.db`. `TOKENLENS_CACHE` selects another cache. `TOKENLENS_HOME` selects an isolated source home and takes precedence over `CODEX_HOME` and `OPENCODE_DB`. Use a separate cache when testing with another home.
 
 ## CLI and troubleshooting
+
+On Windows, open PowerShell in the app folder and use `.\tokenlens-cli.exe` in place of `./tokenlens`. The Argos feed and systemd commands are for Linux.
 
     ./tokenlens today --date 2026-12-23
     ./tokenlens sessions --limit 20

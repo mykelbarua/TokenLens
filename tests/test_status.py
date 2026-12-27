@@ -7,6 +7,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import date, timedelta
+from importlib.util import find_spec
 from unittest import mock
 
 from pathlib import Path
@@ -418,6 +419,7 @@ class TestStage4(TlTest):
         self.assertEqual(rc, 0)
         return buf.getvalue()
 
+    @unittest.skipUnless(find_spec('PIL'), 'optional Pillow chart renderer')
     def test_chart_png_valid_and_dimensions(self):
         from PIL import Image
         from tl import chart
@@ -433,6 +435,7 @@ class TestStage4(TlTest):
         self.assertEqual(sdata[:4], b"\x89PNG")
         self.assertEqual(Image.open(io.BytesIO(sdata)).size, (680, 24))
 
+    @unittest.skipUnless(find_spec('PIL'), 'optional Pillow chart renderer')
     def test_chart_cache_hit(self):
         from tl import chart
         cache_dir = self.path("charts")

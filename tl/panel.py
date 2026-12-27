@@ -48,7 +48,8 @@ def _timestamp(ts, now):
         return 'Updated just now'
     if now - ts < 3600:
         return f'Updated {int((now - ts) / 60)} min ago'
-    return time.strftime('Last scan %b %-d, %H:%M', time.localtime(ts))
+    local = time.localtime(ts)
+    return time.strftime(f'Last scan %b {local.tm_mday}, %H:%M', local)
 
 
 def render(cache, executable, today, now, states, last_scan, stale, burn_start, burn_end):

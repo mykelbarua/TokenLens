@@ -135,9 +135,26 @@ class Cache:
             "SELECT mtime, size, scanned_at, rows_seen, status, error"
             " FROM sources WHERE agent=? AND path=?", (agent, path)).fetchone()
 
-    def unavailable(self, discovered):
-        """Registered sources absent from this scan. Never reopen a stored path."""
-        return sorted(set(self.con.execute('SELECT agent, path FROM sources')).difference(discovered))
+    def match_sources(self, discovered):
+        """Return stable source keys and any missing entries with saved history."""
+        registered = set(self.con.execute('SELECT agent, path FROM sources'))
+        if os.name == 'nt' and registered:
+            # Some Windows filesystems preserve the supplied path spelling
+            # even after realpath(). Reuse the known key only for the same
+            # file, as individual directories can be case sensitive.
+            aliases = {(a, os.path.normcase(p)): p for a, p in registered}
+            matched = []
+            for agent, path in discovered:
+                old = aliases.get((agent, os.path.normcase(path)))
+                if old and (agent, path) not in registered:
+                    try:
+                        if os.path.samefile(old, path):
+                            path = old
+                    except OSError:
+                        pass  # No longer accessible. Keep its history separate.
+                matched.append((agent, path))
+            discovered = matched
+        return discovered, sorted(registered.difference(discovered))
 
     def mark_source(self, agent, path, mtime, size, rows_seen,
                     status="ok", error=None):

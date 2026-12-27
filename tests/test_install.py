@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@unittest.skipIf(os.name == 'nt', 'requires the GNOME and systemd installer')
 class TestInstall(unittest.TestCase):
     def setUp(self):
         ctx = tempfile.TemporaryDirectory(prefix='tokenlens-integration-')

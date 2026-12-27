@@ -7,15 +7,39 @@ def _home(home=None):
     return home or os.environ.get("TOKENLENS_HOME") or os.path.expanduser("~")
 
 
+def windows_data_dir():
+    """Keep per-user state outside the program, including portable installs."""
+    base = os.getenv('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), 'AppData', 'Local')
+    return os.path.abspath(os.path.join(base, 'TokenLens'))
+
+
+def resolve_windows_paths(env):
+    """Resolve overrides before the dashboard, tray or scanner changes cwd."""
+    # OPENCODE_DB is relative to OpenCode's data folder, never the launch folder.
+    for key in ('LOCALAPPDATA', 'TOKENLENS_HOME', 'TOKENLENS_CACHE', 'CODEX_HOME'):
+        value = env.get(key)
+        if not value or (key == 'TOKENLENS_CACHE' and value == ':memory:'):
+            continue
+        path = os.path.abspath(os.path.expanduser(value) if key == 'CODEX_HOME' else value)
+        if path != value:
+            env[key] = path
+
+
 def _dedup(paths):
     seen = set()
     out = []
     for p in paths:
-        rp = os.path.realpath(p)
+        rp = os.path.normcase(os.path.realpath(p))
         if rp not in seen:
             seen.add(rp)
             out.append(p)
     return out
+
+
+def _profiles(home):
+    directory = os.path.join(home, '.hermes', 'profiles')
+    # A user's profile directory may itself contain literal brackets.
+    return sorted(glob.glob(os.path.join(glob.escape(directory), '*', 'state.db')))
 
 
 def hermes_dbs(home=None):
@@ -25,9 +49,7 @@ def hermes_dbs(home=None):
     main = os.path.join(home, ".hermes", "state.db")
     if os.path.exists(main):
         out.append(main)
-    for p in sorted(glob.glob(os.path.join(home, ".hermes", "profiles", "*", "state.db"))):
-        if "/.deleted/" not in p:
-            out.append(p)
+    out.extend(_profiles(home))  # glob's * excludes hidden profiles, including .deleted
     return _dedup(out)
 
 
@@ -37,14 +59,27 @@ def zcode_dbs(home=None):
     return [p] if os.path.exists(p) else []
 
 
+def _opencode(home):
+    """Return both detected files and missing locations for doctor."""
+    override = os.getenv('OPENCODE_DB') if not home and not os.getenv('TOKENLENS_HOME') else None
+    root = _home(home)
+    data = os.path.join(root, '.local', 'share', 'opencode')
+    if override:
+        if override == ':memory:':
+            return [], [('opencode', override, 'in-memory database')]
+        path = os.path.abspath(os.path.join(data, override))
+        return ([path], []) if os.path.isfile(path) else ([], [('opencode', path, 'not found')])
+    found, missing = [], []
+    for directory in (data, os.path.join(root, '.config', 'opencode')):
+        paths = sorted(glob.glob(os.path.join(glob.escape(directory), '*.db')))
+        found.extend(paths)
+        if not paths:
+            missing.append(('opencode', os.path.join(directory, '*.db'), 'no DB files'))
+    return _dedup(found), missing
+
+
 def opencode_dbs(home=None):
-    """All *.db under the two known OpenCode data dirs (main + legacy leftovers)."""
-    home = _home(home)
-    out = []
-    for d in (os.path.join(home, ".local", "share", "opencode"),
-              os.path.join(home, ".config", "opencode")):
-        out.extend(sorted(glob.glob(os.path.join(d, "*.db"))))
-    return _dedup(out)
+    return _opencode(home)[0]
 
 
 def codex_home(home=None):
@@ -68,12 +103,17 @@ def all_sources(home=None):
     root = codex_home(home)
     if has_rollout_dirs(root):
         srcs.append(('codex', root))
+    if os.name == 'nt':
+        # SQLite keys are case sensitive. Ask Windows for the actual spelling
+        # so drive letter changes and directory aliases keep one history.
+        return [(agent, os.path.realpath(path)) for agent, path in srcs]
     return srcs
 
 
 def expected_but_missing(home=None):
     """Canonical paths that were NOT found (informational, for doctor)."""
     root = codex_home(home)
+    _, missing_opencode = _opencode(home)
     home = _home(home)
     out = []
     if not has_rollout_dirs(root):
@@ -81,14 +121,11 @@ def expected_but_missing(home=None):
     hmain = os.path.join(home, ".hermes", "state.db")
     if not os.path.exists(hmain):
         out.append(("hermes", hmain, "not found"))
-    if not glob.glob(os.path.join(home, ".hermes", "profiles", "*", "state.db")):
+    if not _profiles(home):
         out.append(("hermes", os.path.join(home, ".hermes", "profiles", "*", "state.db"),
                     "no profile DBs (glob empty)"))
     z = os.path.join(home, ".zcode", "cli", "db", "db.sqlite")
     if not os.path.exists(z):
         out.append(("zcode", z, "not found"))
-    for d in (os.path.join(home, ".local", "share", "opencode"),
-              os.path.join(home, ".config", "opencode")):
-        if not os.path.isdir(d) or not glob.glob(os.path.join(d, "*.db")):
-            out.append(("opencode", os.path.join(d, "*.db"), "no DB files"))
+    out.extend(missing_opencode)
     return out

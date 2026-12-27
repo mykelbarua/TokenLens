@@ -21,9 +21,10 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 16
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "TokenLens"
+VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "TokenLens for Windows x64"
 VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" "TokenLens contributors"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 sauucee"
 
 !define PRODUCT_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\TokenLens"
 !define MENU "$SMPROGRAMS\TokenLens"

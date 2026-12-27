@@ -110,6 +110,18 @@ jobs:
 
           with zipfile.ZipFile(archive) as bundle:
               bundle.extractall(dist)
+      - name: Check the Windows file properties of setup and both launchers
+        shell: pwsh
+        run: |
+          $setup = Get-Item 'dist/TokenLens-*-windows-x64-setup.exe'
+          $version = $setup.Name.Split('-')[1]
+          foreach ($file in $setup, (Get-Item dist/TokenLens/TokenLens.exe), (Get-Item dist/TokenLens/tokenlens-cli.exe)) {
+            $info = $file.VersionInfo
+            if ($info.ProductName -ne 'TokenLens' -or $info.FileDescription -notlike 'TokenLens*' -or
+                $info.ProductVersion -ne $version -or $info.FileVersion -ne $version) {
+              throw "Unexpected Windows file properties for $($file.Name). Expected TokenLens $version. $info"
+            }
+          }
       - name: Test installation, locked files, upgrade and removal
         shell: python
         run: |

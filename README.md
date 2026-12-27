@@ -10,7 +10,7 @@ Track token usage across Codex, Hermes, OpenCode and ZCode on your own computer.
 
 ### Windows 10 and 11 (x64)
 
-Download one of the [Windows packages](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0). Both include Python and GTK and run without administrator rights. The packages are unsigned. [Check the SHA-256 hash](install/windows/README.md#verify-the-packages) before opening your download.
+Download one of the [Windows packages](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0). Both include Python and GTK and run without administrator rights. **Version 1.1.0 is unsigned.** Windows may show an unknown publisher warning. [Check your download in PowerShell](install/windows/README.md#verify-the-packages) before opening it.
 
 - **Install for your account** by running `TokenLens-1.1.0-windows-x64-setup.exe`. Open **TokenLens** from Start. **Start tray at sign-in** is optional and off by default.
 - **Run without installing** by extracting `TokenLens-1.1.0-windows-x64.zip`. Keep the entire `TokenLens` folder together and open `TokenLens.exe`.

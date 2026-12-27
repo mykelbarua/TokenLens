@@ -4,17 +4,31 @@ Use the x64 installer or portable ZIP on Windows 10 or 11. Both include the dash
 
 ## Verify the packages
 
-Download the [installer](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64-setup.exe) or [portable ZIP](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64.zip) and save [SHA256SUMS](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/SHA256SUMS) in the same folder. Both packages are unsigned. Windows may show an unknown publisher warning.
+**Version 1.1.0 is unsigned.** Windows may show an unknown publisher warning. Open PowerShell in your download folder and paste the block for your file before running setup or extracting the ZIP. You only need the file you downloaded.
 
-Before running setup or extracting the ZIP, open PowerShell in the download folder. Run the first command and the one for your package.
+**[Installer](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64-setup.exe)**
 
 ```powershell
-Get-Content .\SHA256SUMS
-Get-FileHash -Algorithm SHA256 .\TokenLens-1.1.0-windows-x64-setup.exe
-Get-FileHash -Algorithm SHA256 .\TokenLens-1.1.0-windows-x64.zip
+if ((Get-FileHash -LiteralPath '.\TokenLens-1.1.0-windows-x64-setup.exe' -Algorithm SHA256 -ErrorAction Stop).Hash -ne
+    'fa3671db8d8336609a16cdbb152774f9dac1e4ab50e7f3af7cf02559374cfcdf') {
+    throw 'Installer checksum mismatch. Do not open this file.'
+} else {
+    'Installer matches TokenLens 1.1.0.'
+}
 ```
 
-Compare the hash with the line for your file, ignoring letter case. If they differ, stop and download the files again from the [1.1.0 release](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0). A matching hash checks file integrity. It cannot verify the publisher's identity.
+**[Portable ZIP](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64.zip)**
+
+```powershell
+if ((Get-FileHash -LiteralPath '.\TokenLens-1.1.0-windows-x64.zip' -Algorithm SHA256 -ErrorAction Stop).Hash -ne
+    '4e15a4fa69bc69da1d27694a75d0aea33b146f4658b52ccf33cf05cd6aea6ec8') {
+    throw 'ZIP checksum mismatch. Do not extract this file.'
+} else {
+    'ZIP matches TokenLens 1.1.0.'
+}
+```
+
+If the check fails, stop and download a fresh copy from the [1.1.0 release](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0). A match confirms the file has the same SHA-256 hash as the [original Windows build](https://github.com/sauucee/TokenLens/actions/runs/52153194717). It cannot verify the publisher’s identity. The same hashes are in [SHA256SUMS](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/SHA256SUMS).
 
 ## Install or unpack
 
@@ -77,7 +91,9 @@ The build writes the ZIP, setup program and checksum manifest to `dist`. Add `--
 
 ### Test on Windows
 
-Use a clean, disposable Windows account with a separate Python installation. Copy the three build outputs into `dist` under the checkout and verify them as above. The installer test creates and removes a real per-user installation, Start menu entries, a startup shortcut and registry entries. It refuses to run if it finds an existing installation or data directory.
+Use a clean, disposable Windows account with a separate Python installation. Copy the three build outputs into `dist` under the checkout. Compare the hashes with that build’s `SHA256SUMS` before running the tests. A rebuild can have different hashes from the published release.
+
+The installer test creates and removes a real per-user installation, Start menu entries, a startup shortcut and registry entries. It refuses to run if it finds an existing installation or data directory.
 
 ```powershell
 python -m pip install --only-binary=:all: Pillow
@@ -88,3 +104,46 @@ python tests/windows_bundle.py .\dist\TokenLens
 ```
 
 The bundle test uses synthetic Codex records and a temporary profile. It opens the packaged dashboard and tray, checks that repeat launches reuse the existing windows, and verifies incremental scans and totals.
+
+## Verify a newer GitHub build
+
+The published v1.1.0 release predates build attestations. Use the [checks above](#verify-the-packages) for that release.
+
+For subsequent pushes to `main` or a version tag, the [Windows workflow](../../.github/workflows/windows.yml) signs a record of the ZIP, installer and checksum file after the Windows tests pass. The record links those exact bytes to the workflow, Git ref and source commit. Windows still needs a trusted publisher signature to identify the publisher of an EXE.
+
+To check a newer download with the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify), supply the file and the release tag you expect. For an Actions build from `main`, use `refs/heads/main` as the ref and pass `--source-digest` with the full commit ID from the run.
+
+```powershell
+$file = Read-Host 'Path to the downloaded file'
+$tag = Read-Host 'Release tag including v'
+gh attestation verify $file --repo sauucee/TokenLens `
+  --signer-workflow sauucee/TokenLens/.github/workflows/windows.yml `
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+```
+
+## Prepare a Microsoft Store submission
+
+The Store route is optional. Microsoft signs [MSIX packages distributed through the Store](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options) after certification. This does not sign downloads on GitHub. Eligible individual developers can [register for free](https://learn.microsoft.com/windows/apps/publish/faq/get-started-with-the-microsoft-store). Check availability for your account and region before enrolling.
+
+1. Complete the publisher identity check and reserve the app name in Partner Center. Under **Product management → Product identity**, copy the values exactly.
+2. In the GitHub repository, add the following **Actions variables**. They appear in the package manifest and may be visible to anyone with access to the public workflow. No certificate, password or Store access token is required.
+
+   | Variable | Partner Center value |
+   | --- | --- |
+   | `STORE_IDENTITY_NAME` | Package/Identity/Name |
+   | `STORE_PUBLISHER` | Package/Identity/Publisher, including `CN=` |
+   | `STORE_PUBLISHER_DISPLAY_NAME` | Package/Properties/PublisherDisplayName |
+   | `STORE_DISPLAY_NAME` | Reserved app name, defaults to TokenLens |
+
+3. Open **Actions → Windows → Run workflow** on the reviewed revision. Select **Prepare a Microsoft Store submission**. When it passes, download the separate `TokenLens-store-submission` artifact within seven days. Extract the unsigned `TokenLens.msix` for Partner Center. The workflow never submits or publishes it.
+4. Review the listing, privacy disclosures and package in Partner Center. Explain the `runFullTrust` capability during certification. TokenLens uses a Win32 desktop app and tray to read the current user’s local agent logs and databases and to write a usage cache. It runs without administrator privileges.
+
+For a local build on Windows, install the Windows SDK and Pillow. Extract the verified ZIP for the matching source version into an empty `dist` folder and set the same identity values as environment variables. From the repository root, run the command below. Use a new output filename for each attempt.
+
+```powershell
+python install/windows/msix.py --app dist/TokenLens --output dist/TokenLens.msix `
+  --identity-name "$env:STORE_IDENTITY_NAME" --publisher "$env:STORE_PUBLISHER" `
+  --publisher-display-name "$env:STORE_PUBLISHER_DISPLAY_NAME"
+```
+
+Add `--display-name` if the reserved name differs from TokenLens. The package targets Windows 10 build 19041 or later on x64. It exposes `tokenlens-cli.exe` as an app execution alias. Start the tray from the dashboard menu. Windows may isolate and remove newly created [packaged app data](https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes) on uninstall. Export any history you need to keep first.

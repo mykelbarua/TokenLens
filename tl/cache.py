@@ -7,7 +7,7 @@ reasoning).
 import os
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from .db import readonly_uri
 
 SCHEMA_VERSION = "3"
@@ -182,12 +182,19 @@ class Cache:
         per-request rows): a full re-aggregation per scan keeps past days
         stable and idempotent.
         """
-        for table in ('usage', 'usage_hour', 'usage_minute'):
-            self.con.execute(f'DELETE FROM {table} WHERE agent=? AND source=?', (agent, path))
-        self.append_usage(agent, path, agg, hours, minutes)
-        if last_ts:
-            self._touch_activity(agent, last_ts)
-        self.commit()
+        self.replace_usage_batches(agent, path, [(agg, hours, minutes, last_ts)])
+
+    def replace_usage_batches(self, agent, path, batches):
+        """Replace one source once, merging repeated keys across bounded batches."""
+        # The CLI transaction also covers the source fingerprint. Standalone
+        # collectors need the same rollback guarantee if a later batch fails.
+        with nullcontext() if self._batch else self.con:
+            for table in ('usage', 'usage_hour', 'usage_minute'):
+                self.con.execute(f'DELETE FROM {table} WHERE agent=? AND source=?', (agent, path))
+            for agg, hours, minutes, last_ts in batches:
+                self.append_usage(agent, path, agg, hours, minutes)
+                if last_ts is not None:
+                    self._touch_activity(agent, last_ts)
 
     def append_usage(self, agent, path, agg, hours, minutes):
         """Add a batch of new events inside the caller's source transaction."""
@@ -263,6 +270,14 @@ class Cache:
             self._touch_activity(agent, ts)
 
     # --- seen (delta state for cumulative sources) --------------------------
+    def session_baseline(self, agent, path, sid):
+        """Pick the newest counters even if a legacy cache kept multiple models."""
+        row = self.con.execute(
+            "SELECT input, output, cache_read, cache_write, reasoning, model FROM seen"
+            " WHERE agent=? AND source=? AND session_id=?"
+            " ORDER BY seen_at DESC, model DESC LIMIT 1", (agent, path, sid)).fetchone()
+        return (row[:5], row[5]) if row else None
+
     def all_seen(self, agent, path):
         out = {}
         for sid, model, i, o, cr, cw, r, seen_at in self.con.execute(

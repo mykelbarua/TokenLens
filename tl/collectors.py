@@ -163,143 +163,76 @@ def check_schema(agent, path):
         con.close()
 
 
-def scan_hermes(cache, path, progress=None):
-    """Full re-aggregation of the append-only ledger (stateless, idempotent).
+def _ledger_batches(cursor, agent, stats, progress):
+    """Aggregate only one fetch at a time. SQLite merges keys across batches."""
+    zcode = agent == 'zcode'
+    last_report = 0
+    while rows := cursor.fetchmany(BATCH):
+        daily, hours, minutes = {}, {}, {}
+        last_ts = None
+        for sid, model, i, o, cr, cw, r, seen in rows:
+            stats.rows += 1
+            if None in (i, o, cr, cw, r):
+                stats.bump("null_counters")
+            i, o, cr, cw, r = _ints((i, o, cr, cw, r))
+            if min(i, o, cr, cw, r) < 0:
+                stats.bump("negative_counters")
+                i, o, cr, cw, r = (max(0, n) for n in (i, o, cr, cw, r))
+            if zcode:
+                # Only ZCode includes reads in gross input. Both agents
+                # already include reasoning in output.
+                if i < cr:
+                    stats.bump("net_input_negative")
+                i = max(0, i - cr)
+            total = i + o + cr + cw
+            if seen is not None:
+                ts = float(seen) / 1000.0 if zcode else float(seen)
+                minute = minute_of(ts)
+                day = minute[:10]
+                for buckets, key in ((hours, minute[:13]), (minutes, minute)):
+                    bucket = buckets.setdefault(key, [0, 0])
+                    bucket[0] += total
+                    bucket[1] += 1
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+            else:
+                day = day_of(None)
+            key = (sid if sid is not None else UNKNOWN, model or UNKNOWN, day)
+            values = daily.setdefault(key, [0] * 7)
+            for index, amount in enumerate((i, o, cr, cw, r, total, 1)):
+                values[index] += amount
+        if progress and stats.rows // PROGRESS_EVERY > last_report:
+            last_report = stats.rows // PROGRESS_EVERY
+            unit = 'requests' if zcode else 'ledger rows'
+            progress(f"  {agent} … {stats.rows} {unit}")
+        yield daily, hours, minutes, last_ts
 
-    input is already NET of cache; reasoning is a subset of output, so
-    total = input + output + cache_read + cache_write (FINDINGS section 1).
-    """
+
+def _scan_ledger(cache, path, agent, query, progress):
     stats = ScanStats()
     con = ro_open(path)
     try:
-        cur = con.execute(
-            "SELECT session_id, model, input_tokens, output_tokens,"
-            " cache_read_tokens, cache_write_tokens, reasoning_tokens,"
-            " COALESCE(last_seen, first_seen)"
-            f" FROM {HERMES_TABLE}")
-        agg = {}
-        hours = {}
-        minutes = {}
-        last_ts = None
-        last_report = 0
-        while True:
-            rows = cur.fetchmany(BATCH)
-            if not rows:
-                break
-            for sid, model, i, o, cr, cw, r, seen in rows:
-                stats.rows += 1
-                if None in (i, o, cr, cw, r):
-                    stats.bump("null_counters")
-                i, o, cr, cw, r = _ints((i, o, cr, cw, r))
-                if i < 0 or o < 0 or cr < 0 or cw < 0 or r < 0:
-                    stats.bump("negative_counters")
-                    i, o, cr, cw, r = (max(0, i), max(0, o), max(0, cr),
-                                       max(0, cw), max(0, r))
-                row_total = i + o + cr + cw  # reasoning NOT added (subset)
-                key = (sid if sid is not None else UNKNOWN,
-                       model if model else UNKNOWN, day_of(seen))
-                a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
-                a[0] += i
-                a[1] += o
-                a[2] += cr
-                a[3] += cw
-                a[4] += r
-                a[5] += 1
-                if seen is not None:
-                    h = hour_of(seen)
-                    ht = hours.setdefault(h, [0, 0])
-                    ht[0] += row_total
-                    ht[1] += 1
-                    mt = minutes.setdefault(minute_of(seen), [0, 0])
-                    mt[0] += row_total
-                    mt[1] += 1
-                    ts = float(seen)
-                    if last_ts is None or ts > last_ts:
-                        last_ts = ts
-            if progress and stats.rows // PROGRESS_EVERY > last_report:
-                last_report = stats.rows // PROGRESS_EVERY
-                progress(f"  hermes … {stats.rows} ledger rows")
-        out = {}
-        for key, (i, o, cr, cw, r, ev) in agg.items():
-            total = i + o + cr + cw  # reasoning NOT added: subset of output
-            out[key] = (i, o, cr, cw, r, total, ev)
-        cache.replace_usage("hermes", path, out, hours=hours, last_ts=last_ts,
-                            minutes=minutes)
+        batches = _ledger_batches(con.execute(query), agent, stats, progress)
+        cache.replace_usage_batches(agent, path, batches)
         return stats
     finally:
         con.close()
+
+
+def scan_hermes(cache, path, progress=None):
+    """Rebuild the ledger using net input and timestamps in seconds."""
+    return _scan_ledger(cache, path, 'hermes',
+                        "SELECT session_id, model, input_tokens, output_tokens,"
+                        " cache_read_tokens, cache_write_tokens, reasoning_tokens,"
+                        f" COALESCE(last_seen, first_seen) FROM {HERMES_TABLE}", progress)
 
 
 def scan_zcode(cache, path, progress=None):
-    """Full re-aggregation of per-request rows (stateless, idempotent).
-
-    input is GROSS of cache_read -> net_input = input - cache_read (clamped);
-    reasoning is a subset of output, so
-    total = net_input + cache_read + cache_write + output (FINDINGS section 2).
-    """
-    stats = ScanStats()
-    con = ro_open(path)
-    try:
-        cur = con.execute(
-            "SELECT session_id, model_id, input_tokens, output_tokens,"
-            " reasoning_tokens, cache_creation_input_tokens,"
-            " cache_read_input_tokens, started_at"
-            f" FROM {ZCODE_TABLE}")
-        agg = {}
-        hours = {}
-        minutes = {}
-        last_ts = None
-        last_report = 0
-        while True:
-            rows = cur.fetchmany(BATCH)
-            if not rows:
-                break
-            for sid, model, i, o, r, cw, cr, started in rows:
-                stats.rows += 1
-                if None in (i, o, r, cw, cr):
-                    stats.bump("null_counters")
-                i, o, r, cw, cr = _ints((i, o, r, cw, cr))
-                if min(i, o, r, cw, cr) < 0:
-                    stats.bump("negative_counters")
-                    i, o, r, cw, cr = (max(0, i), max(0, o), max(0, r),
-                                       max(0, cw), max(0, cr))
-                net = i - cr
-                if net < 0:
-                    stats.bump("net_input_negative")
-                    net = 0
-                row_total = net + cr + cw + o
-                key = (sid if sid is not None else UNKNOWN,
-                       model if model else UNKNOWN, day_of(started, ms=True))
-                a = agg.setdefault(key, [0, 0, 0, 0, 0, 0])
-                a[0] += net
-                a[1] += o
-                a[2] += cr
-                a[3] += cw
-                a[4] += r
-                a[5] += 1
-                if started is not None:
-                    h = hour_of(started, ms=True)
-                    ht = hours.setdefault(h, [0, 0])
-                    ht[0] += row_total
-                    ht[1] += 1
-                    mt = minutes.setdefault(minute_of(started, ms=True), [0, 0])
-                    mt[0] += row_total
-                    mt[1] += 1
-                    ts = float(started) / 1000.0
-                    if last_ts is None or ts > last_ts:
-                        last_ts = ts
-            if progress and stats.rows // PROGRESS_EVERY > last_report:
-                last_report = stats.rows // PROGRESS_EVERY
-                progress(f"  zcode … {stats.rows} requests")
-        out = {}
-        for key, (i, o, cr, cw, r, ev) in agg.items():
-            total = i + cr + cw + o  # = gross input + output
-            out[key] = (i, o, cr, cw, r, total, ev)
-        cache.replace_usage("zcode", path, out, hours=hours, last_ts=last_ts,
-                            minutes=minutes)
-        return stats
-    finally:
-        con.close()
+    """Rebuild requests using gross input and timestamps in milliseconds."""
+    return _scan_ledger(cache, path, 'zcode',
+                        "SELECT session_id, model_id, input_tokens, output_tokens,"
+                        " cache_read_input_tokens, cache_creation_input_tokens,"
+                        f" reasoning_tokens, started_at FROM {ZCODE_TABLE}", progress)
 
 
 def scan_opencode(cache, path, progress=None):
@@ -319,12 +252,10 @@ def scan_opencode(cache, path, progress=None):
         missing = [c for c in OPENCODE_NEED if c not in _columns(con, table)]
         if missing:
             raise SchemaError(f"missing columns: {missing}")
-        # Counters belong to the session. Its model label can change between
-        # scans, so comparing on (session, model) would charge all tokens again.
-        seen = {}
-        for (sid, model), (values, at) in cache.all_seen("opencode", path).items():
-            if sid not in seen or seen[sid][2] <= at:
-                seen[sid] = (values, model, at)
+        # An initial import has no baselines. Otherwise use the session index
+        # instead of holding a second copy of the entire registry in memory.
+        has_seen = cache.con.execute(
+            "SELECT 1 FROM seen WHERE agent='opencode' AND source=? LIMIT 1", (path,)).fetchone()
         # Earlier caches recorded daily totals before time buckets existed.
         # A single first-sight event on the creation day is recoverable. Never
         # invent times for a historical aggregate of multiple increments.
@@ -333,12 +264,7 @@ def scan_opencode(cache, path, progress=None):
             missing.append(not cache.con.execute(
                 f"SELECT 1 FROM {table_name} WHERE agent='opencode' AND source=? LIMIT 1",
                 (path,)).fetchone())
-        backfill = {}
-        if seen and any(missing):
-            backfill = {sid: (day, total) for sid, day, total in cache.con.execute(
-                "SELECT session_id, MIN(day), SUM(total) FROM usage "
-                "WHERE agent='opencode' AND source=? GROUP BY session_id "
-                "HAVING SUM(events)=1", (path,))}
+        backfill = has_seen and any(missing)
         now = time.time()
         n_first = n_grew = n_same = 0
         cur = con.execute(
@@ -355,13 +281,20 @@ def scan_opencode(cache, path, progress=None):
                 counters = tuple(max(0, n) for n in _ints((i, o, cr, cw, r)))
                 model = parse_model(model)
                 sid = sid if sid is not None else UNKNOWN
-                prev = seen.get(sid)
-                if (sid in backfill and created is not None and
-                        backfill[sid][0] == day_of(created, ms=True)):
-                    cache.add_buckets(
-                        'opencode', path, hour_of(created, ms=True) if missing[0] else None,
-                        minute_of(created, ms=True) if missing[1] else None,
-                        backfill[sid][1], float(updated or created) / 1000.0)
+                # A session can change models without resetting its counters.
+                prev = cache.session_baseline('opencode', path, sid) if has_seen else None
+                if backfill and prev and created is not None:
+                    old = cache.con.execute(
+                        "SELECT MIN(day), SUM(total) FROM usage WHERE agent='opencode'"
+                        " AND source=? AND session_id=? HAVING SUM(events)=1", (path, sid)).fetchone()
+                    if old and old[0] == day_of(created, ms=True):
+                        cache.add_buckets(
+                            'opencode', path, hour_of(created, ms=True) if missing[0] else None,
+                            minute_of(created, ms=True) if missing[1] else None,
+                            old[1], float(updated or created) / 1000.0)
+                if prev == (counters, model):
+                    n_same += 1
+                    continue
                 if prev and prev[1] != model:
                     cache.con.execute("DELETE FROM seen WHERE agent='opencode' "
                                       "AND source=? AND session_id=?", (path, sid))

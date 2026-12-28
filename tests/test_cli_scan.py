@@ -3,7 +3,10 @@
 import os
 import sqlite3
 import unittest
+from unittest.mock import patch
 
+from tests.test_hermes import hermes_db
+from tests.test_zcode import zcode_db
 from tl.cli import _scan_one
 from tl.db import file_state
 from tests.helpers import TlTest
@@ -68,6 +71,54 @@ if __name__ == "__main__":
 
 
 class TestScanIntegrity(TlTest):
+    def test_ledger_scans_bound_batches_and_merge_repeated_keys(self):
+        # Deliberately split one session and time bucket across three batches.
+        ts = 1798000000
+        for agent in ('hermes', 'zcode'):
+            with self.subTest(agent=agent):
+                path = self.path(agent + '.db')
+                ids = ['repeat', 'a', 'b', 'repeat', 'repeat']
+                if agent == 'hermes':
+                    hermes_db(path, [(sid, 'm', 50, 5, 40, 2, 1, ts, ts) for sid in ids])
+                else:
+                    zcode_db(path, [(sid, 'm', 90, 5, 1, 2, 40, ts * 1000, 'done') for sid in ids])
+                with patch('tl.collectors.BATCH', 2), \
+                        patch.object(self.cache, 'append_usage', wraps=self.cache.append_usage) as write:
+                    self.assertEqual(_scan_one(self.cache, agent, path)[0], 'scanned')
+                    self.assertEqual(write.call_count, 3)
+                    for batch in write.call_args_list:
+                        self.assertTrue(all(len(part) <= 2 for part in batch.args[2:]))
+                rows = self.usage(agent)
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(rows[-1][3:], (150, 15, 120, 6, 3, 291, 3))
+                for table in ('usage_hour', 'usage_minute'):
+                    self.assertEqual(self.cache.con.execute(
+                        f'SELECT total, events FROM {table} WHERE agent=?', (agent,)).fetchall(),
+                        [(485, 5)])
+                self.assertEqual(self.cache.agent_activity()[agent], ts)
+                self.assertEqual(_scan_one(self.cache, agent, path, force=True)[0], 'scanned')
+                self.assertEqual(self.usage(agent), rows)
+
+    def test_corrupt_later_batch_keeps_entire_previous_snapshot(self):
+        path = hermes_db(self.path('ledger.db'), [('ok', 'm', 10, 2, 5, 1, 0, 100, 100)])
+        self.assertEqual(_scan_one(self.cache, 'hermes', path)[0], 'scanned')
+
+        def snapshot():
+            return [self.cache.con.execute(f'SELECT * FROM {table}').fetchall()
+                    for table in ('usage', 'usage_hour', 'usage_minute', 'activity')]
+
+        before = snapshot()
+        writer = sqlite3.connect(path)
+        writer.execute('UPDATE session_model_usage SET input_tokens=900,last_seen=5000')
+        writer.execute("INSERT INTO session_model_usage VALUES('bad','m','broken',0,0,0,0,1,1)")
+        writer.commit()
+        writer.close()
+        with patch('tl.collectors.BATCH', 1), \
+                patch.object(self.cache, 'append_usage', wraps=self.cache.append_usage) as write:
+            self.assertEqual(_scan_one(self.cache, 'hermes', path, force=True)[0], 'schema-error')
+            write.assert_called_once()
+        self.assertEqual(snapshot(), before)
+
     def test_wal_only_write_is_detected(self):
         p = oc_db(self.path('source #1 東京.db' if os.name == 'nt' else 'source #1?.db'))
         writer = sqlite3.connect(p)

@@ -2,6 +2,7 @@
 import sqlite3
 import time
 import unittest
+from unittest.mock import patch
 
 from tl.collectors import SchemaError, parse_model, scan_opencode
 from tests.helpers import TlTest
@@ -76,6 +77,29 @@ class TestOpenCode(TlTest):
         stats = scan_opencode(self.cache, p)
         self.assertEqual(self.usage("opencode"), first)
         self.assertIn("0 grew", stats.notes)
+
+    def test_unchanged_sessions_do_not_load_or_rewrite_the_whole_registry(self):
+        path = oc_db(self.path('o.db'), [
+            (str(i), 'm', 100, 10, 50, 5, 7, CREATED, CREATED) for i in range(30)])
+        scan_opencode(self.cache, path)
+        oc_update(path, '5', (101, 10, 50, 5, 7), CREATED + DAY_MS)
+        writes = self.cache.con.total_changes
+        with patch.object(self.cache, 'all_seen', side_effect=AssertionError('read entire registry')):
+            stats = scan_opencode(self.cache, path)
+            self.assertIn('1 grew, 29 unchanged', stats.notes)
+            self.assertEqual(self.cache.con.total_changes - writes, 5)
+            writes = self.cache.con.total_changes
+            scan_opencode(self.cache, path)
+            self.assertEqual(self.cache.con.total_changes, writes)
+
+    def test_most_recent_legacy_model_supplies_the_delta_baseline(self):
+        path = oc_db(self.path('o.db'), [('s', 'third', 125, 0, 0, 0, 0, CREATED, CREATED)])
+        self.cache.set_seen('opencode', path, 's', 'newer', (120, 0, 0, 0, 0), 20)
+        self.cache.set_seen('opencode', path, 's', 'older', (100, 0, 0, 0, 0), 10)
+        self.cache.commit()
+        scan_opencode(self.cache, path)
+        self.assertEqual(self.row('s')[8], 5)
+        self.assertEqual(list(self.cache.all_seen('opencode', path)), [('s', 'third')])
 
     def test_growth_adds_delta_on_updated_day(self):
         p = oc_db(self.path("o.db"), [

@@ -8,7 +8,7 @@ import time
 
 from . import dashboard, discover
 from .cache import Cache
-from .cli import STALE_AFTER_S, _source_states, cache_path
+from .cli import _source_states, cache_path
 from .panel import compact
 from .report import AGENT_NAMES
 
@@ -76,7 +76,7 @@ def snapshot():
         problem = 'Scan incomplete · Check Data sources'
     elif not last_scan or any(s == 'never scanned' for _, _, s, _ in states):
         problem = 'New source ready to scan'
-    elif now - last_scan > STALE_AFTER_S:
+    elif any(s == 'stale' for _, _, s, _ in states):
         problem = 'Usage may be out of date'
     else:
         problem = None

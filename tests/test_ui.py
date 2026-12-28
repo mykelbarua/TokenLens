@@ -465,6 +465,71 @@ class TestDashboard(TlTest):
                 self.assertEqual(scan.call_args_list, [*expected, call(self.cache.path, force=True)])
                 self.assertEqual(self.win.data['detail']['days'], 7 if scanning else 1)
 
+    def test_linux_dashboard_takes_over_only_after_the_timer_has_had_time_to_run(self):
+        from tl.dashboard import SCAN_S, REFRESH_S
+        due = SCAN_S + REFRESH_S
+        with patch('tl.ui.sys', platform='linux'), patch.object(self.win, 'reload') as reload:
+            for state, age, expected in (
+                    ('fresh', SCAN_S, False), ('fresh', due - 1, False), ('fresh', due, True),
+                    ('missing', due, False), ('never scanned', 2, True), ('stale', 2, True)):
+                with self.subTest(state=state, age=age):
+                    reload.reset_mock()
+                    self.win.data['last_scan_age_s'] = age
+                    self.win.data['sources'][0]['state'] = state
+                    self.win._loaded(self.win.data, None, False)
+                    if expected:
+                        reload.assert_called_once_with(scan=True, automatic=True)
+                    else:
+                        reload.assert_not_called()
+
+    def test_linux_scan_failure_waits_before_retrying_empty_cache(self):
+        from tl.dashboard import SCAN_S
+        data = dict(self.win.data, last_scan=None, last_scan_age_s=None)
+        data['sources'][0]['state'] = 'never scanned'
+        with patch('tl.ui.sys', platform='linux'), patch('tl.ui.monotonic', return_value=10) as clock, \
+                patch.object(self.win, 'reload') as reload:
+            self.win._loaded(data, 'Scan failed', True)
+            clock.return_value += SCAN_S - 1
+            self.win._loaded(data, None, False)
+            reload.assert_not_called()
+            clock.return_value += 1
+            self.win._loaded(data, None, False)
+            reload.assert_called_once_with(scan=True, automatic=True)
+
+    def test_overdue_source_is_visible_even_when_another_source_just_updated(self):
+        from tl.ui import when_scanned
+        self.win.data['sources'].append(dict(self.win.data['sources'][0], agent='hermes'))
+        self.win.data['sources'][0]['state'] = 'stale'
+        self.win.data['last_scan_age_s'] = 225
+        self.win.data['stale'] = True
+        self.assertEqual(when_scanned(self.win.data), 'Scan incomplete')
+        self.win._sources()
+        dialog = self.win.get_visible_dialog()
+        self.assertTrue(any('Overdue' in t for t in self.visible_text(dialog)))
+        dialog.force_close()
+
+    @unittest.skipIf(os.name == 'nt', 'Linux standalone dashboard')
+    def test_linux_timer_fallback_imports_real_events_without_recurring_toasts(self):
+        import json
+        from datetime import datetime
+        from pathlib import Path
+        log = Path(self.tmp.name) / '.codex/sessions/new.jsonl'
+        event = {'timestamp': datetime.now().astimezone().isoformat(), 'type': 'event_msg',
+                 'payload': {'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': 101}}}}
+        log.write_text(json.dumps(event) + '\n', encoding='utf-8')
+        self.cache.con.execute('UPDATE sources SET scanned_at=?', (time.time() - 300,))
+        self.cache.commit()
+        with patch.object(self.win, 'notify_user') as notify:
+            self.win._tick()
+            self.wait(lambda: not self.win.loading)
+            self.assertEqual(self.win.view['total'], 259)
+            self.assertLess(self.win.data['last_scan_age_s'], 60)
+            notify.assert_not_called()
+            self.win.reload(scan=True)
+            self.wait(lambda: not self.win.loading)
+            notify.assert_called_once_with('Usage updated')
+            self.assertEqual(self.win.view['total'], 259)
+
     def test_windows_dashboard_scans_only_available_sources_when_due(self):
         from tl.dashboard import SCAN_S
         api = Mock()
@@ -481,7 +546,7 @@ class TestDashboard(TlTest):
                     self.win.data['sources'][0]['state'] = state
                     self.win._loaded(self.win.data, None, False)
                     if due:
-                        reload.assert_called_once_with(scan=True)
+                        reload.assert_called_once_with(scan=True, automatic=True)
                     else:
                         reload.assert_not_called()
 
@@ -500,7 +565,7 @@ class TestDashboard(TlTest):
             reload.assert_not_called()
             clock.return_value += 1
             self.win._loaded(data, None, False)
-            reload.assert_called_once_with(scan=True)
+            reload.assert_called_once_with(scan=True, automatic=True)
 
     def test_windows_scan_notifies_the_tray_even_if_the_range_changed(self):
         api = Mock()

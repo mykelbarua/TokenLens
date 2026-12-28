@@ -61,6 +61,7 @@ def render(cache, executable, today, now, states, last_scan, stale, burn_start, 
     last60 = cache.minute_total(burn_start, burn_end)
     failed = {a for a, _, s, _ in states if s == 'missing' or s.startswith('scan ')}
     new = {a for a, _, s, _ in states if s == 'never scanned'}
+    overdue = {a for a, _, s, _ in states if s == 'stale'}
     status_icon = 'dialog-warning-symbolic' if stale or new else 'tokenlens-symbolic'
     result = [f'{compact(total)} | iconName={status_icon}', '---']
     if last_scan is None:
@@ -74,6 +75,8 @@ def render(cache, executable, today, now, states, last_scan, stale, burn_start, 
             result.append('Scan incomplete · ' + ', '.join(escape(name(a)) for a in sorted(failed)))
         elif new:
             result.append('Ready to scan · ' + ', '.join(escape(name(a)) for a in sorted(new)))
+        elif overdue:
+            result.append('Scan overdue · ' + ', '.join(escape(name(a)) for a in sorted(overdue)))
         elif stale:
             result.append('Usage may be out of date')
         else:
@@ -98,8 +101,9 @@ def render(cache, executable, today, now, states, last_scan, stale, burn_start, 
             ranges.append(f'--View {days}-day chart | iconName=x-office-calendar-symbolic {command}')
         if ranges:
             result.extend(['---', *ranges])
+    updated = '' if failed or overdue or new else f'   <small>{_timestamp(last_scan, now)}</small>'
     result.extend(['---',
                    'Open dashboard | iconName=window-new-symbolic ' + _action(executable, 'dashboard'),
-                   f'Scan now   <small>{_timestamp(last_scan, now)}</small> | iconName=view-refresh-symbolic '
+                   f'Scan now{updated} | iconName=view-refresh-symbolic '
                    + _action(executable, 'scan', '--quiet') + ' refresh=true'])
     return '\n'.join(result)

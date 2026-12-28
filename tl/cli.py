@@ -48,8 +48,8 @@ def _stamp(ts, fmt="%Y-%m-%d %H:%M:%S"):
 def _source_states(cache):
     """Per detected or previously scanned source: (agent, path, state, registry_row).
 
-    State is decided by os.stat fingerprint comparison ONLY — no agent
-    database is ever opened here (status must stay cache-only).
+    Check each source's own timestamp and stat fingerprint. A recent scan
+    of another source can hide an interrupted scan. Never open agent data.
     """
     out = []
     sources, unavailable = cache.match_sources(discover.all_sources())
@@ -64,6 +64,8 @@ def _source_states(cache):
             state = "never scanned"
         elif row[4] != "ok":
             state = f"scan {row[4]}"
+        elif not row[2] or time.time() - row[2] > STALE_AFTER_S:
+            state = "stale"
         elif agent != "codex" and (row[0], row[1]) != (mtime, size):
             state = "changed"
         else:
@@ -452,7 +454,7 @@ def read_status(cache, *, mode='json', days=30, end=None, include_details=True):
     elif age > STALE_AFTER_S:
         stale_reasons.append(f"last scan {_age_text(last_scan)}")
     stale_reasons.extend(f'{agent}: {state}' for agent, _, state, _ in states
-                         if state == 'missing' or state.startswith('scan '))
+                         if state in ('missing', 'stale') or state.startswith('scan '))
     stale = bool(stale_reasons)
 
     if mode == 'argos':

@@ -134,6 +134,39 @@ class TestStatus(TlTest):
         self.assertTrue(payload["stale"])
         self.assertTrue(any("last scan" in r for r in payload["stale_reasons"]))
 
+    def test_today_and_sessions_flag_an_old_unchanged_cache(self):
+        self.seed()
+        self.cache.con.execute("UPDATE sources SET scanned_at=?", (time.time() - 900,))
+        self.cache.commit()
+        for command in ('today', 'sessions'):
+            with self.subTest(command=command), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main([command]), 0)
+                self.assertIn('cache: STALE', out.getvalue())
+                self.assertNotIn('cache: fresh', out.getvalue())
+
+    def test_a_recent_source_cannot_hide_an_overdue_one(self):
+        from tl import dashboard, wintray
+        self.seed()
+        self.cache.con.execute("UPDATE sources SET scanned_at=?", (time.time() - 900,))
+        self.cache.commit()
+        root = Path(self.home) / '.codex'
+        (root / 'sessions').mkdir(parents=True)
+        self.cache.mark_source('codex', str(root), 1, 1, 0)
+        for report in (json.loads(self.run_status('--json')), dashboard.load_status(compact=True)):
+            self.assertTrue(report['stale'])
+            self.assertLess(report['last_scan_age_s'], 60)
+            self.assertTrue(any('hermes' in reason for reason in report['stale_reasons']))
+            states = {s['agent']: s['state'] for s in report['sources']}
+            self.assertEqual(states, {'hermes': 'stale', 'codex': 'fresh'})
+        menu = self.run_status('--argos')
+        self.assertIn('dialog-warning', menu.splitlines()[0])
+        self.assertIn('Scan overdue · Hermes', menu)
+        self.assertNotIn('Updated just now', menu)
+        self.assertIn('out of date', wintray.snapshot().tip())
+        register_hermes(self.cache, self.home, 4)
+        self.assertFalse(json.loads(self.run_status('--json'))['stale'])
+        self.assertIsNone(wintray.snapshot().problem)
+
     def test_empty_cache(self):
         payload = json.loads(self.run_status("--json"))
         self.assertEqual(payload["total"], 0)

@@ -76,11 +76,13 @@ The panel uses the Argos GNOME Shell extension. Install and enable Argos separat
 
 The installer writes a launcher, named icons, a user service and timer, and the Argos plugin. It honors XDG_CONFIG_HOME and XDG_DATA_HOME. The default paths are under ~/.config and ~/.local/share. These files point to this checkout. Re-run the installer and reload the user service manager if you move it.
 
-The timer checks sources every three minutes. The panel reads the cache every minute and on opening. The dashboard also refreshes from the cache every minute. Select **Scan now** in either place for an immediate scan. The panel shows today’s total, the last 60 minute buckets, session count, and usage by agent. Expand the 7-day and 30-day rows for longer ranges. Select an agent to open that period in the existing dashboard window. Argos adds an edit-plugin shortcut at the bottom.
+The timer checks sources every three minutes. The panel reads the cache every minute and on opening. The dashboard checks the cache every minute. If the timer is absent or stops updating the cache, an open dashboard scans after four minutes without an update. It also picks up newly discovered sources. Select **Scan now** in either place for an immediate scan.
+
+The panel shows today’s total, the last 60 minute buckets, session count, and usage by agent. Expand the 7-day and 30-day rows for longer ranges. Select an agent to open that period in the existing dashboard window. Argos adds an edit-plugin shortcut at the bottom.
 
 The dashboard reads the selected period on a worker thread and exits when you close its window. It defaults to GTK’s Cairo renderer to keep memory use low and respects an existing GSK_RENDERER setting. To try hardware acceleration on a high-resolution display, run `GSK_RENDERER=vulkan ./tokenlens dashboard` after closing the current window.
 
-The scanner and panel command exit after each run. The scheduled scanner runs at lower CPU priority with a 128 MiB memory limit. To check the most recent scheduled scan on your computer, run the following command.
+The scanner and panel command exit after each run. The scheduled scanner runs at lower CPU priority with a 128 MiB memory limit. Hermes and ZCode scans process 2,000 rows at a time. OpenCode checks each session against its saved counters and skips writes for unchanged sessions. To check the most recent scheduled scan on your computer, run the following command.
 
     systemctl --user show tokenlens-scan.service -p Result -p MemoryPeak -p CPUUsageNSec
 

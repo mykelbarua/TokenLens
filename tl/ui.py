@@ -150,6 +150,9 @@ def when_scanned(data):
         return 'Not scanned'
     if any(s['state'] == 'missing' or s.get('scan_status') not in (None, 'ok') for s in data['sources']):
         return 'Scan incomplete'
+    states = {s['state'] for s in data['sources']}
+    if 'stale' in states and states.intersection(('fresh', 'changed')):
+        return 'Scan incomplete'
     if age < 60:
         return 'Updated just now'
     if age < 3600:
@@ -704,7 +707,7 @@ class DashboardWindow(Adw.ApplicationWindow):
         Gtk.StyleContext.remove_provider_for_display(self.get_display(), self.provider)
         return False
 
-    def reload(self, scan=False, force=False):
+    def reload(self, scan=False, force=False, *, automatic=False):
         if self.closed:
             return
         days, end = self.days, self.end
@@ -738,29 +741,31 @@ class DashboardWindow(Adw.ApplicationWindow):
             except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
                 print(f'TokenLens refresh failed: {exc}', file=sys.stderr)
                 error = 'Could not load local usage. Try scanning again.'
-            GLib.idle_add(self._loaded, data, error, scan)
+            GLib.idle_add(self._loaded, data, error, scan, automatic)
         threading.Thread(target=read, daemon=True).start()
 
     def _scan_due(self, data):
-        if not any(s['state'] != 'missing' for s in data['sources']):
+        if monotonic() < self.retry_scan_at or not any(s['state'] != 'missing' for s in data['sources']):
             return False
+        due = not data['last_scan'] or any(s['state'] in ('never scanned', 'stale') for s in data['sources'])
         if sys.platform != 'win32':
-            return not data['last_scan']
+            # Allow a full refresh interval for the optional systemd timer.
+            # A standalone dashboard still has to pick up new activity.
+            return due or data['last_scan_age_s'] >= dashboard.SCAN_S + dashboard.REFRESH_S
         # Windows has no systemd timer. Only take over when the tray is off.
         from .win32 import tray_running
-        due = (not data['last_scan'] or data['last_scan_age_s'] >= dashboard.SCAN_S
-               or any(s['state'] == 'never scanned' for s in data['sources']))
-        return due and monotonic() >= self.retry_scan_at and not tray_running(self.db_path)
+        return (due or data['last_scan_age_s'] >= dashboard.SCAN_S) and not tray_running(self.db_path)
 
-    def _loaded(self, data, error, scanned):
+    def _loaded(self, data, error, scanned, automatic=False):
         self.loading = False
         self.active_scan = None
-        if scanned and sys.platform == 'win32':
-            from .win32 import refresh_tray
+        if scanned:
             # A failed scanner may leave the cache timestamp unchanged. Limit
             # automatic retries even if another range supersedes this report.
             self.retry_scan_at = monotonic() + dashboard.SCAN_S if error else 0
-            refresh_tray(self.db_path)
+            if sys.platform == 'win32':
+                from .win32 import refresh_tray
+                refresh_tray(self.db_path)
         if self.closed:
             return False
         if self.pending:
@@ -797,9 +802,9 @@ class DashboardWindow(Adw.ApplicationWindow):
                 self._summarize()
                 self._update_sidebar()
             if not scanned and self._scan_due(data):
-                self.reload(scan=True)
+                self.reload(scan=True, automatic=True)
                 return False
-            if scanned and not error:
+            if scanned and not error and not automatic:
                 self.notify_user('Usage updated')
         elif self.data:
             # Restore the period of the last good report after a read failure.
@@ -1398,13 +1403,14 @@ class DashboardWindow(Adw.ApplicationWindow):
             for source in rows:
                 path = source['path'].replace(os.path.expanduser('~') + os.sep, '~' + os.sep, 1)
                 state = source['state']
-                text = {'fresh': 'Scanned', 'changed': 'New activity since scan', 'never scanned': 'Ready to scan',
-                        'missing': 'Missing'}.get(state, state.capitalize())
+                text = {'fresh': 'Scanned', 'stale': 'Overdue', 'changed': 'New activity since scan',
+                        'never scanned': 'Ready to scan', 'missing': 'Missing'}.get(state, state.capitalize())
                 count = source['rows_seen']
                 if count is not None:
                     unit = 'usage event' if agent == 'codex' else 'row'
                     text += f' · {count:,} {unit}{"s" if count != 1 else ""}'
-                group.append(label(text, 'warning' if state == 'missing' or state.startswith('scan ') else 'subtle', wrap=True))
+                warning = state in ('missing', 'stale') or state.startswith('scan ')
+                group.append(label(text, 'warning' if warning else 'subtle', wrap=True))
                 group.append(label(path, 'caption', 'muted', wrap=True, selectable=True, max_width_chars=55,
                                    wrap_mode=Pango.WrapMode.CHAR))
                 if source.get('error'):

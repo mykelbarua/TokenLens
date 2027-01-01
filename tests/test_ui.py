@@ -399,7 +399,7 @@ class TestDashboard(TlTest):
         self.assertLessEqual(self.win.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0], 350)
 
     def test_menus_reopen_and_calendar_applies_the_selected_end_date(self):
-        from gi.repository import GLib
+        from gi.repository import GLib, Gtk
         self.win._layout(1)
         for menu in (self.win.agents, self.win.dates):
             for _ in range(2):
@@ -409,7 +409,9 @@ class TestDashboard(TlTest):
                 self.wait(lambda: not menu.get_popover())
         self.win.agents.popup()
         choices = self.win.agents.get_popover().get_child()
-        choices.get_first_child().get_next_sibling().emit('clicked')
+        codex, = [item for item in self.widgets(Gtk.Button, choices)
+                  if 'Codex' in self.visible_text(item)]
+        codex.emit('clicked')
         self.wait(lambda: self.win.agent == 'codex' and not self.win.agents.get_popover())
         self.win.dates.popup()
         container = self.win.dates.get_popover().get_child()

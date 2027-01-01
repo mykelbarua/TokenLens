@@ -54,14 +54,13 @@ class TestClaude(TlTest):
         self.assertEqual(self.cache.hour_totals(minute[:13], minute[:13])[0][1], 1750)
 
     def test_events_on_separate_days_split(self):
-        d1 = datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc)
-        d2 = datetime(2026, 4, 2, 3, 0, tzinfo=timezone.utc)
+        # The scanner groups by local date, not by UTC date.
+        d1 = datetime(2026, 4, 1, 23, 59).astimezone()
+        d2 = datetime(2026, 4, 2, 0, 1).astimezone()
         self.scan([assistant('s1', 'm', d1, input_tokens=100, output_tokens=10),
                    assistant('s1', 'm', d2, input_tokens=200, output_tokens=20)])
-        rows = self.usage('claude')
-        self.assertEqual(len(rows), 2)
-        self.assertEqual({r[2] for r in rows},
-                         {minute_of(d.timestamp())[:10] for d in (d1, d2)})
+        self.assertEqual([(r[2], r[8]) for r in self.usage('claude')],
+                         [('2026-04-01', 110), ('2026-04-02', 220)])
 
     def test_cache_creation_fallback_keys_are_summed(self):
         stamp = datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc)

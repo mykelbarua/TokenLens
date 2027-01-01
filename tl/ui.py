@@ -183,6 +183,10 @@ def generated(row):
 def event_count(row):
     units = {'codex': ('request', 'requests'), 'zcode': ('request', 'requests'),
              'claude': ('request', 'requests'), 'deepseek': ('request', 'requests'),
+             'gemini': ('request', 'requests'), 'qwen': ('request', 'requests'),
+             'pi': ('request', 'requests'), 'goose': ('request', 'requests'),
+             'continue': ('request', 'requests'), 'sdk': ('request', 'requests'),
+             'cline': ('record', 'records'), 'roo': ('record', 'records'),
              'hermes': ('batch', 'batches'), 'opencode': ('update', 'updates')}
     singular, plural = units.get(row['agent'], ('event', 'events'))
     count = row['events']

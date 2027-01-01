@@ -28,6 +28,30 @@ def oc_db(path):
 
 
 class TestScanSkip(TlTest):
+    def test_discovered_claude_subagent_usage_reaches_reports_once(self):
+        from datetime import datetime, timezone
+        from tests.test_claude import assistant
+        from tl import discover
+        # Parent usage is its own request, not an aggregate of its child's.
+        stamp = datetime(2026, 4, 1, 12, tzinfo=timezone.utc)
+        for rel, sid, tokens in (
+                ('.claude/projects/project/parent.jsonl', 'parent', 100),
+                ('.claude/projects/project/parent/subagents/agent-child.jsonl', 'child', 40)):
+            path = self.path(rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as stream:
+                stream.write(assistant(sid, 'model', stamp, input_tokens=tokens,
+                                       output_tokens=10) + '\n')
+        sources = discover.all_sources(self.tmp.name)
+        self.assertEqual(len(sources), 2)
+        for agent, path in sources:
+            self.assertEqual(_scan_one(self.cache, agent, path)[0], 'scanned')
+            self.assertEqual(_scan_one(self.cache, agent, path)[0], 'skipped')
+        self.assertEqual([(row[0], row[8]) for row in self.usage('claude')],
+                         [('child', 50), ('parent', 110)])
+        self.assertEqual(self.cache.con.execute(
+            'SELECT SUM(total), SUM(events) FROM usage').fetchone(), (160, 2))
+
     def test_unchanged_skipped_changed_rescanned(self):
         p = oc_db(self.path("o.db"))
         mtime, size = file_state(p)

@@ -24,6 +24,14 @@ AGENTS = {
     "zcode": {"hints": ("zcode",)},
     "claude": {"hints": ("claude",)},
     "deepseek": {"hints": ("deepseek", "deepai", "dsh")},
+    "gemini": {"hints": ("gemini",)},
+    "qwen": {"hints": ("qwen",)},
+    "pi": {"hints": ("pi-coding-agent",)},
+    "goose": {"hints": ("goose",)},
+    "continue": {"hints": ("continue",)},
+    "cline": {"hints": ("cline",)},
+    "roo": {"hints": ("roo-code", "roo-cline")},
+    "sdk": {"hints": ()},
 }
 
 DESKTOP_DIRS = [
@@ -49,6 +57,14 @@ INSTALL_DIRS = {
 FALLBACKS = {
     "claude": ("CC", (217, 160, 91)),
     "deepseek": ("DS", (111, 156, 242)),
+    "gemini": ("GM", (128, 170, 255)),
+    "qwen": ("QW", (182, 156, 247)),
+    "pi": ("PI", (241, 156, 156)),
+    "goose": ("GS", (184, 203, 124)),
+    "continue": ("CO", (105, 203, 210)),
+    "cline": ("CL", (210, 185, 155)),
+    "roo": ("RO", (229, 159, 198)),
+    "sdk": ("SD", (164, 179, 201)),
 }
 
 

@@ -40,7 +40,8 @@ class TestDiscover(unittest.TestCase):
         self.assertEqual(srcs, [])
         missing = {a for a, _, _ in discover.expected_but_missing(self.home)}
         self.assertEqual(missing, {"hermes", "zcode", "opencode", "codex",
-                                   "claude", "deepseek"})
+                                   "claude", "deepseek", "gemini", "qwen", "pi",
+                                   "goose", "continue", "cline", "roo", "sdk"})
 
     def test_partial_home(self):
         self.touch(".hermes/state.db")
@@ -50,7 +51,8 @@ class TestDiscover(unittest.TestCase):
         # hermes main DB found; only the (informational) profiles-glob note remains
         missing = {a for a, _, _ in discover.expected_but_missing(self.home)}
         self.assertEqual(missing, {"hermes", "zcode", "opencode", "codex",
-                                   "claude", "deepseek"})
+                                   "claude", "deepseek", "gemini", "qwen", "pi",
+                                   "goose", "continue", "cline", "roo", "sdk"})
         hermes_notes = [w for a, _, w in discover.expected_but_missing(self.home)
                         if a == "hermes"]
         self.assertEqual(hermes_notes, ["no profile DBs (glob empty)"])
@@ -72,13 +74,47 @@ class TestDiscover(unittest.TestCase):
         self.assertFalse(any('no profile DBs' in reason for _, _, reason in missing))
         self.assertEqual(sum(agent == 'opencode' for agent, *_ in missing), 1)
 
-    def test_finds_claude_transcripts_only_at_top_level(self):
+    def test_finds_claude_parent_and_documented_subagents_only(self):
         self.touch(".claude/projects/-enc/session-a.jsonl")
+        child = self.touch(".claude/projects/-enc/session-a/subagents/agent-child.jsonl")
         self.touch(".claude/projects/-enc/.hidden.jsonl")
         self.touch(".claude/projects/-enc/memory/summary.jsonl")  # artifact subdir
         self.touch(".claude/projects/-enc/a1e7063e/notes.txt")    # unrelated
+        self.touch(".claude/projects/-enc/session-a/subagents/notes.jsonl")
+        self.touch(".claude/projects/-enc/session-a/tool-results/result.jsonl")
         files = discover.claude_files(self.home)
-        self.assertEqual([os.path.basename(p) for p in files], ["session-a.jsonl"])
+        self.assertEqual(set(files), {child, os.path.join(
+            self.home, '.claude/projects/-enc/session-a.jsonl')})
+
+    def test_claude_config_override_and_isolated_homes(self):
+        custom = self.touch('custom [config]/projects/-enc/session.jsonl')
+        standard = self.touch('.claude/projects/-enc/session.jsonl')
+        config = os.path.dirname(os.path.dirname(os.path.dirname(custom)))
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=config, TOKENLENS_HOME='',
+                        HOME=self.home, USERPROFILE=self.home):
+            self.assertEqual(discover.claude_files(), [custom])
+            self.assertNotIn('claude', {a for a, *_ in discover.expected_but_missing()})
+            self.assertEqual(discover.claude_files(self.home), [standard])
+            os.environ['TOKENLENS_HOME'] = self.home
+            self.assertEqual(discover.claude_files(), [standard])
+
+    def test_claude_override_missing_diagnostics_use_same_root(self):
+        config = os.path.join(self.home, 'empty [config]')
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=config, TOKENLENS_HOME='',
+                        HOME=self.home, USERPROFILE=self.home):
+            self.assertEqual(discover.claude_files(), [])
+            notes = [(path, why) for agent, path, why in discover.expected_but_missing()
+                     if agent == 'claude']
+            self.assertEqual(len(notes), 1)
+            self.assertTrue(notes[0][0].startswith(os.path.join(config, 'projects')))
+
+    def test_claude_override_expands_tilde_and_relative_paths(self):
+        custom = self.touch('config/projects/-enc/session.jsonl')
+        for config in ('~/config', os.path.relpath(os.path.join(self.home, 'config'))):
+            with self.subTest(config=config), patch.dict(
+                    os.environ, CLAUDE_CONFIG_DIR=config, TOKENLENS_HOME='',
+                    HOME=self.home, USERPROFILE=self.home):
+                self.assertEqual(discover.claude_files(), [custom])
 
     def test_finds_dsh_zstd_sessions(self):
         self.touch(".dsh/sessions/--home--/session-1/session.v4.jsonl.zstd")

@@ -10,12 +10,15 @@ Accounting rules and their proof live in FINDINGS.md:
 """
 import json
 import time
+from datetime import datetime
 
 from .db import ro_open
 
 BATCH = 2000
 PROGRESS_EVERY = 5000
 UNKNOWN = "(unknown)"
+# Transcript lines can be huge (attachments, scrollback). Read bounded chunks.
+MAX_RECORD = 2 * 1024 * 1024
 
 # Canonical counter order everywhere: (input, output, cache_read,
 # cache_write, reasoning).
@@ -334,3 +337,94 @@ def scan_opencode(cache, path, progress=None):
         return stats
     finally:
         con.close()
+
+
+def scan_claude(cache, path, progress=None):
+    """Claude Code transcript: per-request usage on 'assistant' lines.
+
+    message.usage counters: input_tokens is NET (excludes cache read and
+    creation); cache_read_input_tokens -> cache_read; cache_creation_input_tokens
+    -> cache_write (some proxies emit claude_cache_creation_1_h_tokens +
+    claude_cache_creation_5_m_tokens instead — summed). output_tokens_details
+    may carry reasoning_tokens, a subset of output that is recorded but never
+    added to the total. Stateless full re-aggregation per scan (hermes-style):
+    a transcript compaction drops the compacted days from the cache (documented).
+    """
+    stats = ScanStats()
+    agg, hours, minutes = {}, {}, {}
+    last_ts = None
+    parsed = 0
+    with open(path, 'rb') as stream:
+        oversized = False
+        while True:
+            raw = stream.readline(MAX_RECORD)
+            if not raw:
+                break
+            if oversized or (len(raw) == MAX_RECORD and not raw.endswith(b'\n')):
+                oversized = not raw.endswith(b'\n')
+                continue
+            try:
+                row = json.loads(raw)
+            except (ValueError, RecursionError):
+                if raw.endswith(b'\n'):
+                    stats.bump('invalid_json')
+                continue
+            if not isinstance(row, dict):
+                continue
+            parsed += 1
+            if row.get('type') != 'assistant':
+                continue
+            msg = row.get('message')
+            usage = msg.get('usage') if isinstance(msg, dict) else None
+            if not isinstance(usage, dict):
+                continue
+            i = usage.get('input_tokens')
+            o = usage.get('output_tokens')
+            cr = usage.get('cache_read_input_tokens')
+            one_h = usage.get('claude_cache_creation_1_h_tokens')
+            five_m = usage.get('claude_cache_creation_5_m_tokens')
+            if one_h is not None or five_m is not None:
+                # Proxy adapters report granular cache buckets; some carry a
+                # zeroed cache_creation_input_tokens alongside them.
+                cw = (one_h or 0) + (five_m or 0)
+            else:
+                cw = usage.get('cache_creation_input_tokens')
+            details = usage.get('output_tokens_details')
+            r = details.get('reasoning_tokens') if isinstance(details, dict) else 0
+            i, o, cr, cw, r = _ints((i, o, cr, cw, r))
+            if min(i, o, cr, cw, r) < 0:
+                stats.bump('negative_counters')
+                i, o, cr, cw, r = (max(0, n) for n in (i, o, cr, cw, r))
+            total = i + o + cr + cw
+            if not total:
+                continue
+            stamp = row.get('timestamp')
+            try:
+                parsed_ts = datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+                epoch = parsed_ts.timestamp()
+                minute = minute_of(epoch)
+                day = minute[:10]
+            except (ValueError, TypeError, OverflowError, OSError):
+                stats.bump('invalid_timestamp')
+                continue  # matches codex: an untimed event is dropped
+            sid = row.get('sessionId') or row.get('session_id')
+            if not isinstance(sid, str) or not sid:
+                sid = UNKNOWN
+            model = msg.get('model') if isinstance(msg, dict) else None
+            if not isinstance(model, str) or not model:
+                model = row.get('requestedModel') or UNKNOWN
+            key = (sid, model, day)
+            values = agg.setdefault(key, [0] * 7)
+            for index, amount in enumerate((i, o, cr, cw, r, total, 1)):
+                values[index] += amount
+            for buckets, bucket in ((hours, minute[:13]), (minutes, minute)):
+                pair = buckets.setdefault(bucket, [0, 0])
+                pair[0] += total
+                pair[1] += 1
+            stats.rows += 1
+            last_ts = max(last_ts or epoch, epoch)
+    if not parsed:
+        raise SchemaError('no JSONL records in transcript')
+    cache.replace_usage('claude', path, agg, hours=hours, last_ts=last_ts,
+                        minutes=minutes)
+    return stats

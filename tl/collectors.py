@@ -117,6 +117,10 @@ def _columns(con, table):
 
 def check_schema(agent, path):
     """(ok, detail, counts) — doctor support. Read-only."""
+    if agent == "claude":  # transcript files, not SQLite
+        return _check_transcript(path)
+    if agent == "deepseek":
+        return _check_dsh(path)
     con = ro_open(path)
     try:
         names = _table_names(con)
@@ -165,6 +169,62 @@ def check_schema(agent, path):
         return False, f"unknown agent {agent}", {}
     finally:
         con.close()
+
+
+def _check_transcript(path):
+    """Claude Code transcript: JSONL that includes usage-bearing records."""
+    with open(path, 'rb') as stream:
+        first = stream.readline(MAX_RECORD)
+        try:
+            json.loads(first)
+        except (ValueError, RecursionError):
+            return False, "not a JSONL transcript", {}
+        events = 0
+        oversized = False
+        stream.seek(0)
+        while True:
+            raw = stream.readline(MAX_RECORD)
+            if not raw:
+                break
+            if oversized or (len(raw) == MAX_RECORD and not raw.endswith(b'\n')):
+                oversized = not raw.endswith(b'\n')
+                continue
+            try:
+                row = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict) and row.get('type') == 'assistant':
+                msg = row.get('message')
+                if isinstance(msg, dict) and isinstance(msg.get('usage'), dict):
+                    events += 1
+    return True, "JSONL transcript", {"usage_events": events}
+
+
+def _check_dsh(path):
+    """DeepSeek Harness session: zstd frame of JSONL with usage events."""
+    with open(path, 'rb') as stream:
+        magic = stream.read(4)
+    if magic != b'\x28\xb5\x2f\xfd':
+        return False, "not a zstd frame", {}
+    try:
+        decompress = _load_zstd()
+        with open(path, 'rb') as stream:
+            text = decompress(stream.read())
+    except SchemaError as exc:
+        return False, str(exc), {}
+    except Exception as exc:  # decompression failures are schema problems
+        return False, f"cannot decompress: {exc}", {}
+    events = 0
+    for line in text.decode('utf-8', errors='replace').splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and row.get('type') == 'assistant/message':
+            data = row.get('data')
+            if isinstance(data, dict) and isinstance(data.get('usage'), dict):
+                events += 1
+    return True, "zstd session frame", {"usage_events": events}
 
 
 def _ledger_batches(cursor, agent, stats, progress):

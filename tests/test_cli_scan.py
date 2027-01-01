@@ -2,9 +2,11 @@
 (mtime+size fingerprint) and rescan only changed ones."""
 import os
 import sqlite3
+import time
 import unittest
 from unittest.mock import patch
 
+from tests.test_dsh import HAVE_ZSTD, _compress
 from tests.test_hermes import hermes_db
 from tests.test_zcode import zcode_db
 from tl.cli import _scan_one
@@ -64,6 +66,74 @@ class TestScanSkip(TlTest):
                                "database is locked")
         status, _ = _scan_one(self.cache, "opencode", p)
         self.assertEqual(status, "scanned")
+
+
+class TestNewSources(TlTest):
+    def claude_transcript(self, name='claude.jsonl'):
+        from datetime import datetime, timezone
+        from tests.test_claude import assistant
+        path = self.path(name)
+        with open(path, 'w') as f:
+            f.write(assistant('s1', 'm',
+                              datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc),
+                              input_tokens=100, output_tokens=10) + '\n')
+        return path
+
+    def test_claude_dispatch_scans_skips_and_rescans(self):
+        p = self.claude_transcript()
+        status, detail = _scan_one(self.cache, 'claude', p)
+        self.assertEqual(status, 'scanned')
+        self.assertIn('1 rows', detail)
+        self.assertEqual(self.usage('claude')[0][8], 110)
+        status, detail = _scan_one(self.cache, 'claude', p)
+        self.assertEqual((status, detail), ('skipped', 'unchanged'))
+        os.utime(p, (time.time() + 5, os.path.getsize(p)))
+        status, _ = _scan_one(self.cache, 'claude', p)
+        self.assertEqual(status, 'scanned')  # changed -> rescan
+
+    @unittest.skipUnless(HAVE_ZSTD, 'no zstd support in this interpreter')
+    def test_deepseek_dispatch_scans_skips_and_rescans(self):
+        from tests.test_dsh import message_line, ms, session_line, STAMP
+        p = self.path('session.v4.jsonl.zstd')
+        with open(p, 'wb') as f:
+            f.write(_compress('\n'.join(
+                (session_line(), message_line(3, ms(STAMP), inputTokens=100,
+                                              outputTokens=10))).encode()))
+        status, detail = _scan_one(self.cache, 'deepseek', p)
+        self.assertEqual(status, 'scanned')
+        self.assertIn('1 rows', detail)
+        self.assertEqual(self.usage('deepseek')[0][8], 110)
+        status, detail = _scan_one(self.cache, 'deepseek', p)
+        self.assertEqual((status, detail), ('skipped', 'unchanged'))
+
+    def test_check_schema_claude(self):
+        from tl.collectors import check_schema
+        ok, detail, counts = check_schema('claude', self.claude_transcript())
+        self.assertTrue(ok)
+        self.assertEqual(counts['usage_events'], 1)
+        garbage = self.path('garbage.jsonl')
+        with open(garbage, 'w') as f:
+            f.write('not json\n')
+        ok, detail, counts = check_schema('claude', garbage)
+        self.assertFalse(ok)
+
+    @unittest.skipUnless(HAVE_ZSTD, 'no zstd support in this interpreter')
+    def test_check_schema_deepseek(self):
+        from tl.collectors import check_schema
+        from tests.test_dsh import message_line, ms, session_line, STAMP
+        p = self.path('session.v4.jsonl.zstd')
+        with open(p, 'wb') as f:
+            f.write(_compress('\n'.join(
+                (session_line(), message_line(3, ms(STAMP), inputTokens=5,
+                                              outputTokens=5))).encode()))
+        ok, detail, counts = check_schema('deepseek', p)
+        self.assertTrue(ok)
+        self.assertEqual(counts['usage_events'], 1)
+        garbage = self.path('garbage.zstd')
+        with open(garbage, 'wb') as f:
+            f.write(b'not zstd')
+        ok, detail, counts = check_schema('deepseek', garbage)
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":

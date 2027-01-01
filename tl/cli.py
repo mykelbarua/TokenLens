@@ -84,7 +84,8 @@ def _staleness(cache):
 
 def _scan_one(cache, agent, path, force=False, progress=None):
     """(status, detail). Agent DB read-only; only the cache is written."""
-    from .collectors import SchemaError, scan_hermes, scan_opencode, scan_zcode
+    from .collectors import (SchemaError, scan_claude, scan_dsh, scan_hermes,
+                             scan_opencode, scan_zcode)
     try:
         mtime, size = file_state(path)
     except OSError as e:
@@ -107,6 +108,10 @@ def _scan_one(cache, agent, path, force=False, progress=None):
                 stats = scan_zcode(cache, path, progress)
             elif agent == 'opencode':
                 stats = scan_opencode(cache, path, progress)
+            elif agent == 'claude':
+                stats = scan_claude(cache, path, progress)
+            elif agent == 'deepseek':
+                stats = scan_dsh(cache, path, progress)
             else:
                 raise SchemaError(f'unknown agent {agent}')
             cache.mark_source(agent, path, mtime, size, stats.rows)

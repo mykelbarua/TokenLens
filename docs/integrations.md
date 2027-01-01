@@ -94,7 +94,9 @@ For a new local collector, wire discovery and missing-source diagnostics, schema
 
 ## Evidence limits
 
-The original PR's Python suite ran in an isolated copy: **246 tests, 42 skipped, no failures**. That is historical evidence for the pinned PR, not the test count for this expanded checkout. New collector tests use synthetic fixtures; the linked contracts document their scope. GUI tests, live editor installations and native Windows/macOS filesystems were not exercised for these additions. See the [PR review](pr-1-review.md) for the original reproduction and test scope.
+The original PR's Python suite ran in an isolated copy: **246 tests, 42 skipped, no failures**. See the [PR review](pr-1-review.md) for that historical reproduction and test scope.
+
+The expanded checkout's suite completed with **347 tests run, 42 skipped, no failures** in an isolated delivery checkout. Compilation and whitespace checks passed. Another **37 GTK dashboard tests passed** on a private Broadway display. The remaining window-enlargement test requires more than Broadway's 1,024-pixel display width and fails identically on the pinned original PR. The Linux CI workflow exercises the full GUI suite under Xvfb. New collector tests use synthetic fixtures; the linked contracts document their scope. Live editor installations and native Windows/macOS filesystems were not exercised locally for these additions.
 
 Pinned source links identify inspected formats, not compatibility guarantees for every installed version. OpenHands, Aider, Copilot SDK and other future candidates below point to mutable branches; pin their deployed format and obtain fixtures before implementation. No authenticated usage APIs or personal agent histories were used for this inventory.
 

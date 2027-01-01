@@ -73,6 +73,7 @@ class TestWindowsBuild(unittest.TestCase):
             build.stage(app, [], '1.2.3')
         sources = {path.name: path for path in (build.ROOT / 'tl').glob('*.py')}
         staged = {path.name: path for path in (app / 'tl').glob('*.py')}
+        self.assertIn('updates.py', staged, 'The Windows dashboard needs its update checker module')
         self.assertEqual(set(staged), set(sources))
         for name, source in sources.items():
             with self.subTest(module=name):

@@ -33,6 +33,16 @@ From a terminal with Git and Python 3.11 or newer, run the following commands. I
 
 The CLI and panel feed use Python’s standard library, except that DeepSeek compressed logs need Python's `compression.zstd` or the optional `zstandard` package. The desktop app also needs GTK 4.16+, libadwaita 1.6+, PyGObject and Pycairo with GI support. On Fedora the relevant packages are python3-gobject, python3-cairo, gtk4 and libadwaita. The program can use the system Python for the dashboard if your current interpreter lacks GTK bindings.
 
+### Updates
+
+This checkout adds **Check for updates…** to the dashboard menu. Choose it to compare your installed version with the latest stable public GitHub release. It checks only when requested and sends no usage records, logs or local source paths. The dialog shows both versions and offers no downgrade when the checkout is newer than the published release.
+
+On Windows, the download action opens your browser for the installer or portable ZIP that matches your installation. You still close the dashboard, quit the tray and run the new installer, or unpack the ZIP into a fresh folder. Your per-user history and appearance settings stay in place. Store or provider-managed copies direct you to that provider for updates. See the [Windows update steps](install/windows/README.md#update-or-remove).
+
+For a Linux Git checkout, copy the suggested command, close the dashboard, then run it in a terminal. It uses `git pull --ff-only` to update the checkout’s configured branch and reopens the dashboard. Keep the same checkout and its `.cache` directory to retain history. Resolve any local changes or Git errors before reopening with the updated code. A source copy without Git metadata directs you to the release instructions instead.
+
+The published **1.1.0 downloads do not have this menu**. Existing users need one manual upgrade to a release containing it. These source changes have not yet been published in a new Windows release; the download links above still provide 1.1.0. TokenLens does not replace its own files or install updates automatically.
+
 ## Dashboard
 
 **Overview** opens on the last 30 days. Choose Today, 7 days or 30 days, or use the calendar to set the end date. Dates use local time. Click the large token total to copy the exact number. The sidebar shows each agent’s usage in the selected period. Choose an agent to filter all three pages. On smaller windows, open the sidebar with the top-left button or Ctrl+B.

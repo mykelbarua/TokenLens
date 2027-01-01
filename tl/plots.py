@@ -16,6 +16,7 @@ DARK = {
     'plate': '#242529', 'selected': '#3a3b41', 'accent': '#6cdbb8', 'active': '#263e38',
     'warning': '#ffbc79', 'plot': '#60d6ac', 'prior': '#a2a6b8', 'empty': '#343639',
     'hermes': '#959eff', 'codex': '#60d6ac', 'zcode': '#f4b870', 'opencode': '#db93c1',
+    'claude': '#d9a05b', 'deepseek': '#6f9cf2',
     'input': '#a79af4', 'cache_read': '#68d3b2', 'cache_write': '#729edf', 'output': '#eeb478',
 }
 LIGHT = {
@@ -24,6 +25,7 @@ LIGHT = {
     'plate': '#f1f2f4', 'selected': '#ffffff', 'accent': '#00765d', 'active': '#d8efe7',
     'warning': '#a55512', 'plot': '#078664', 'prior': '#80859c', 'empty': '#e4e6e9',
     'hermes': '#6874db', 'codex': '#149774', 'zcode': '#d48224', 'opencode': '#bc5998',
+    'claude': '#b07330', 'deepseek': '#3b6bd6',
     'input': '#8372ce', 'cache_read': '#159771', 'cache_write': '#5284d5', 'output': '#db8a34',
 }
 

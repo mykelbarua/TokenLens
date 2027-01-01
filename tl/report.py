@@ -1,7 +1,8 @@
 """Range details for the dashboard. One cache snapshot, no agent file reads."""
 from datetime import timedelta
 
-AGENT_NAMES = {'codex': 'Codex', 'hermes': 'Hermes', 'opencode': 'OpenCode', 'zcode': 'ZCode'}
+AGENT_NAMES = {'codex': 'Codex', 'hermes': 'Hermes', 'opencode': 'OpenCode',
+               'zcode': 'ZCode', 'claude': 'Claude Code', 'deepseek': 'DeepSeek'}
 
 
 def name(agent):

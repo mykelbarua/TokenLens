@@ -182,6 +182,7 @@ def generated(row):
 
 def event_count(row):
     units = {'codex': ('request', 'requests'), 'zcode': ('request', 'requests'),
+             'claude': ('request', 'requests'), 'deepseek': ('request', 'requests'),
              'hermes': ('batch', 'batches'), 'opencode': ('update', 'updates')}
     singular, plural = units.get(row['agent'], ('event', 'events'))
     count = row['events']

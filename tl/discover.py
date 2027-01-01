@@ -82,6 +82,23 @@ def opencode_dbs(home=None):
     return _opencode(home)[0]
 
 
+def claude_files(home=None):
+    """Claude Code transcripts live directly under each encoded project dir.
+
+    Only top-level *.jsonl are transcripts; subdirectories hold compaction
+    artifacts and are deliberately not scanned (compact history is lost).
+    """
+    root = os.path.join(_home(home), '.claude', 'projects')
+    return sorted(glob.glob(os.path.join(glob.escape(root), '*', '*.jsonl')))
+
+
+def dsh_files(home=None):
+    """DeepSeek Harness sessions: one zstd frame per session directory."""
+    root = os.path.join(_home(home), '.dsh', 'sessions')
+    return sorted(glob.glob(os.path.join(glob.escape(root), '*', '*',
+                                         'session.v*.jsonl.zstd')))
+
+
 def codex_home(home=None):
     # An explicitly isolated home (including tests) must never leak into the
     # user's real Codex data via an inherited environment variable.
@@ -103,6 +120,8 @@ def all_sources(home=None):
     root = codex_home(home)
     if has_rollout_dirs(root):
         srcs.append(('codex', root))
+    srcs += [("claude", p) for p in claude_files(home)]
+    srcs += [("deepseek", p) for p in dsh_files(home)]
     if os.name == 'nt':
         # SQLite keys are case sensitive. Ask Windows for the actual spelling
         # so drive letter changes and directory aliases keep one history.
@@ -128,4 +147,13 @@ def expected_but_missing(home=None):
     if not os.path.exists(z):
         out.append(("zcode", z, "not found"))
     out.extend(missing_opencode)
+    claude_root = os.path.join(home, ".claude", "projects")
+    if not claude_files(home):
+        out.append(("claude", os.path.join(claude_root, "*", "*.jsonl"),
+                    "no transcript files"))
+    dsh_root = os.path.join(home, ".dsh", "sessions")
+    if not dsh_files(home):
+        out.append(("deepseek", os.path.join(dsh_root, "*", "*",
+                                             "session.v*.jsonl.zstd"),
+                    "no zstd session files"))
     return out

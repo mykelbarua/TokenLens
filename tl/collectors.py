@@ -8,6 +8,7 @@ Accounting rules and their proof live in FINDINGS.md:
 - opencode:  session_v2 / legacy session table; cumulative per session ->
              delta tracking; all five counters independent (reasoning added).
 """
+import io
 import json
 import os
 import time
@@ -201,29 +202,16 @@ def _check_transcript(path):
 
 
 def _check_dsh(path):
-    """DeepSeek Harness session: zstd frame of JSONL with usage events."""
-    with open(path, 'rb') as stream:
-        magic = stream.read(4)
-    if magic != b'\x28\xb5\x2f\xfd':
-        return False, "not a zstd frame", {}
+    """Use the same limits and record validation as a real scan."""
+    events = 0
     try:
-        decompress = _load_zstd()
-        with open(path, 'rb') as stream:
-            text = decompress(stream.read())
+        for row in _dsh_records(path):
+            data = row.get('data')
+            if (row['type'] == 'assistant/message' and isinstance(data, dict)
+                    and isinstance(data.get('usage'), dict)):
+                events += 1
     except SchemaError as exc:
         return False, str(exc), {}
-    except Exception as exc:  # decompression failures are schema problems
-        return False, f"cannot decompress: {exc}", {}
-    events = 0
-    for line in text.decode('utf-8', errors='replace').splitlines():
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(row, dict) and row.get('type') == 'assistant/message':
-            data = row.get('data')
-            if isinstance(data, dict) and isinstance(data.get('usage'), dict):
-                events += 1
     return True, "zstd session frame", {"usage_events": events}
 
 
@@ -491,29 +479,54 @@ def scan_claude(cache, path, progress=None):
     return stats
 
 
-# DeepSeek Harness sessions are single zstd frames of JSONL; refuse unbounded
-# frames that could blow the scan service memory limit.
 DSH_MAX_COMPRESSED = 32 * 1024 * 1024
 
 
 def _load_zstd():
-    """Decompress callable for zstd frames, or raise SchemaError.
-
-    Python 3.14 ships compression.zstd in the stdlib; older interpreters can
-    use the zstandard package. Loaded lazily so the rest of TokenLens keeps
-    working without either.
-    """
+    """Load a streaming reader only when a Harness file is present."""
     try:
-        from compression.zstd import decompress
-        return decompress
+        from compression import zstd
     except ImportError:
         try:
-            import zstandard
-            return zstandard.ZstdDecompressor().decompress
+            import zstandard as zstd
         except ImportError:
             raise SchemaError('zstd support required for DeepSeek Harness '
                               '(Python 3.14+ compression.zstd or the '
-                              'zstandard package)')
+                              'zstandard package)') from None
+    return zstd
+
+
+def _dsh_records(path):
+    """Reject invalid snapshots before they can replace cached history."""
+    zstd = _load_zstd()
+    with open(path, 'rb') as source:
+        size = os.fstat(source.fileno()).st_size
+        if size > DSH_MAX_COMPRESSED:
+            raise SchemaError(f'session file exceeds the zstd size limit ({size} bytes)')
+        found = False
+        try:
+            # The optional zstandard reader does not implement readline itself.
+            with io.BufferedReader(zstd.open(source, 'rb')) as stream:
+                while raw := stream.readline(MAX_RECORD + 1):
+                    if len(raw) > MAX_RECORD:
+                        raise SchemaError('session record exceeds the size limit')
+                    if not raw.strip():
+                        continue
+                    row = json.loads(raw)
+                    if not isinstance(row, dict) or not isinstance(row.get('type'), str):
+                        raise SchemaError('invalid DeepSeek session record')
+                    if row['type'] == 'request/header':
+                        data = row.get('data')
+                        if not isinstance(data, dict) or not isinstance(data.get('header'), dict):
+                            raise SchemaError('invalid DeepSeek request header')
+                    found = True
+                    yield row
+        except (zstd.ZstdError, EOFError):
+            raise SchemaError('invalid or incomplete zstd session frame') from None
+        except (ValueError, RecursionError):
+            raise SchemaError('invalid JSON in DeepSeek session') from None
+        if not found:
+            raise SchemaError('no JSONL records in session frame')
 
 
 def scan_dsh(cache, path, progress=None):
@@ -527,32 +540,13 @@ def scan_dsh(cache, path, progress=None):
     model/selection events set the current model in seq order. Stateless full
     re-aggregation per scan.
     """
-    decompress = _load_zstd()
     stats = ScanStats()
-    size = os.path.getsize(path)
-    if size > DSH_MAX_COMPRESSED:
-        raise SchemaError('session file exceeds the zstd size limit '
-                          f'({size} bytes)')
-    with open(path, 'rb') as stream:
-        raw = stream.read(size)
-    try:
-        text = decompress(raw)
-    except Exception as exc:
-        raise SchemaError(f'not a zstd frame: {exc}') from None
-    lines = text.decode('utf-8', errors='replace').splitlines()
     sid = os.path.basename(os.path.dirname(os.path.abspath(path)))
     model = UNKNOWN
     agg, hours, minutes = {}, {}, {}
     last_ts = None
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            stats.bump('invalid_json')
-            continue
-        if not isinstance(row, dict):
-            continue
-        kind = row.get('type')
+    for row in _dsh_records(path):
+        kind = row['type']
         data = row.get('data')
         if isinstance(data, dict) and kind == 'assistant/message':
             u = data.get('usage')
@@ -595,14 +589,12 @@ def scan_dsh(cache, path, progress=None):
             value = data.get('model')
             if isinstance(value, str) and value:
                 model = value
-        elif isinstance(data, dict) and kind == 'request/header':
-            config = data.get('header', {}).get('config')
+        elif kind == 'request/header':
+            config = data['header'].get('config')
             if isinstance(config, dict):
                 value = config.get('model')
                 if isinstance(value, str) and value:
                     model = value
-    if not lines:
-        raise SchemaError('no JSONL records in session frame')
     cache.replace_usage('deepseek', path, agg, hours=hours, last_ts=last_ts,
                         minutes=minutes)
     return stats

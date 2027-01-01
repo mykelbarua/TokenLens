@@ -21,6 +21,7 @@ except ImportError:
         _compress = zstandard.ZstdCompressor().compress
         HAVE_ZSTD = True
     except ImportError:
+        _compress = None
         HAVE_ZSTD = False
 
 
@@ -163,6 +164,21 @@ class TestDsh(TlTest):
         self.assertEqual(self.usage('deepseek'), [])
         self.assertEqual(stats.anomalies.get('invalid_timestamp'), 1)
 
+    def test_invalid_session_cannot_replace_last_good_snapshot(self):
+        from tl.cli import _scan_one
+        from tl.collectors import check_schema
+        path = self.write([session_line(), message_line(1, ms(STAMP), inputTokens=11)])
+        self.assertEqual(_scan_one(self.cache, 'deepseek', path)[0], 'scanned')
+        before = self.usage('deepseek')
+        self.assertEqual(before[0][8], 11)
+        for bad in ('not JSON', '{"type":"request/header","data":{"header":null}}'):
+            with self.subTest(record=bad):
+                self.write([bad])
+                self.assertEqual(_scan_one(self.cache, 'deepseek', path, force=True)[0],
+                                 'schema-error')
+                self.assertEqual(self.usage('deepseek'), before)
+                self.assertFalse(check_schema('deepseek', path)[0])
+
     def test_garbage_frame_raises(self):
         path = self.path('garbage.zstd')
         with open(path, 'wb') as f:
@@ -171,12 +187,22 @@ class TestDsh(TlTest):
             scan_dsh(self.cache, path)
 
     def test_oversized_file_refused(self):
-        from tl import collectors
-        path = self.path('big.zstd')
-        with open(path, 'wb') as f:
-            f.write(b'\x00' * (collectors.DSH_MAX_COMPRESSED + 1))
-        with self.assertRaises(SchemaError):
-            scan_dsh(self.cache, path)
+        from unittest.mock import patch
+        from tl.collectors import check_schema
+        path = self.write([session_line()])
+        with patch('tl.collectors.DSH_MAX_COMPRESSED', os.path.getsize(path) - 1):
+            with self.assertRaisesRegex(SchemaError, 'size limit'):
+                scan_dsh(self.cache, path)
+            self.assertFalse(check_schema('deepseek', path)[0])
+
+    def test_compressed_record_exceeding_read_limit_fails_safely(self):
+        from unittest.mock import patch
+        from tl.collectors import check_schema
+        path = self.write([session_line(), message_line(1, ms(STAMP), inputTokens=11)])
+        with patch('tl.collectors.MAX_RECORD', 128):
+            with self.assertRaises(SchemaError):
+                scan_dsh(self.cache, path)
+            self.assertFalse(check_schema('deepseek', path)[0])
 
     def test_missing_zstd_support_raises_schema_error(self):
         from unittest.mock import patch

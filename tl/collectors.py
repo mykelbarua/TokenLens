@@ -9,6 +9,7 @@ Accounting rules and their proof live in FINDINGS.md:
              delta tracking; all five counters independent (reasoning added).
 """
 import json
+import os
 import time
 from datetime import datetime
 
@@ -426,5 +427,122 @@ def scan_claude(cache, path, progress=None):
     if not parsed:
         raise SchemaError('no JSONL records in transcript')
     cache.replace_usage('claude', path, agg, hours=hours, last_ts=last_ts,
+                        minutes=minutes)
+    return stats
+
+
+# DeepSeek Harness sessions are single zstd frames of JSONL; refuse unbounded
+# frames that could blow the scan service memory limit.
+DSH_MAX_COMPRESSED = 32 * 1024 * 1024
+
+
+def _load_zstd():
+    """Decompress callable for zstd frames, or raise SchemaError.
+
+    Python 3.14 ships compression.zstd in the stdlib; older interpreters can
+    use the zstandard package. Loaded lazily so the rest of TokenLens keeps
+    working without either.
+    """
+    try:
+        from compression.zstd import decompress
+        return decompress
+    except ImportError:
+        try:
+            import zstandard
+            return zstandard.ZstdDecompressor().decompress
+        except ImportError:
+            raise SchemaError('zstd support required for DeepSeek Harness '
+                              '(Python 3.14+ compression.zstd or the '
+                              'zstandard package)')
+
+
+def scan_dsh(cache, path, progress=None):
+    """DeepSeek Harness session: per-request usage on 'assistant/message' lines.
+
+    Session.vN.jsonl.zstd is a single zstd frame of JSONL, each line carrying
+    {type, seq, time (epoch ms), data}. data.usage on assistant/message lines
+    holds inputTokens (NET of cache), outputTokens, cacheReadTokens,
+    cacheWriteTokens, totalTokens. No reasoning counter exists: reasoning is
+    part of output. The model is NOT on the message: request/header.config and
+    model/selection events set the current model in seq order. Stateless full
+    re-aggregation per scan.
+    """
+    decompress = _load_zstd()
+    stats = ScanStats()
+    size = os.path.getsize(path)
+    if size > DSH_MAX_COMPRESSED:
+        raise SchemaError('session file exceeds the zstd size limit '
+                          f'({size} bytes)')
+    with open(path, 'rb') as stream:
+        raw = stream.read(size)
+    try:
+        text = decompress(raw)
+    except Exception as exc:
+        raise SchemaError(f'not a zstd frame: {exc}') from None
+    lines = text.decode('utf-8', errors='replace').splitlines()
+    sid = os.path.basename(os.path.dirname(os.path.abspath(path)))
+    model = UNKNOWN
+    agg, hours, minutes = {}, {}, {}
+    last_ts = None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            stats.bump('invalid_json')
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get('type')
+        data = row.get('data')
+        if isinstance(data, dict) and kind == 'assistant/message':
+            u = data.get('usage')
+            if not isinstance(u, dict):
+                continue
+            i, o, cr, cw = _ints((u.get('inputTokens'), u.get('outputTokens'),
+                                  u.get('cacheReadTokens'),
+                                  u.get('cacheWriteTokens')))
+            if min(i, o, cr, cw) < 0:
+                stats.bump('negative_counters')
+                i, o, cr, cw = (max(0, n) for n in (i, o, cr, cw))
+            total = i + o + cr + cw
+            if not total:
+                continue
+            if u.get('totalTokens') not in (None, total):
+                stats.bump('total_mismatch')
+            stamp = row.get('time')
+            try:
+                epoch = float(stamp) / 1000.0
+                minute = minute_of(stamp, ms=True)
+                day = minute[:10]
+            except (ValueError, TypeError, OverflowError):
+                stats.bump('invalid_timestamp')
+                continue
+            key = (sid, model, day)
+            values = agg.setdefault(key, [0] * 7)
+            for index, amount in enumerate((i, o, cr, cw, 0, total, 1)):
+                values[index] += amount
+            for buckets, bucket in ((hours, minute[:13]), (minutes, minute)):
+                pair = buckets.setdefault(bucket, [0, 0])
+                pair[0] += total
+                pair[1] += 1
+            stats.rows += 1
+            last_ts = max(last_ts or epoch, epoch)
+        elif kind == 'session':
+            value = row.get('id')
+            if isinstance(value, str) and value:
+                sid = value
+        elif isinstance(data, dict) and kind == 'model/selection':
+            value = data.get('model')
+            if isinstance(value, str) and value:
+                model = value
+        elif isinstance(data, dict) and kind == 'request/header':
+            config = data.get('header', {}).get('config')
+            if isinstance(config, dict):
+                value = config.get('model')
+                if isinstance(value, str) and value:
+                    model = value
+    if not lines:
+        raise SchemaError('no JSONL records in session frame')
+    cache.replace_usage('deepseek', path, agg, hours=hours, last_ts=last_ts,
                         minutes=minutes)
     return stats

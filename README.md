@@ -1,6 +1,6 @@
 # TokenLens
 
-Track token usage across Codex, Hermes, OpenCode and ZCode on your own computer. See which models and sessions account for the most tokens, compare date ranges and export a CSV. TokenLens reads local logs and databases without an API key or account sign-in.
+Track token usage across Codex, Hermes, OpenCode, ZCode, Claude Code and DeepSeek Harness on your own computer. See which models and sessions account for the most tokens, compare date ranges and export a CSV. TokenLens reads local logs and databases without an API key or account sign-in.
 
 **[Windows installer](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/sauucee/TokenLens/releases/download/v1.1.0/TokenLens-1.1.0-windows-x64.zip) · [Linux setup](#linux) · [Release notes and checksums](https://github.com/sauucee/TokenLens/releases/tag/v1.1.0)
 
@@ -43,7 +43,7 @@ Switch to stacked bars for usage by agent. Select a legend entry to isolate that
 
 A session that uses multiple models counts once per agent. Sessions with no recorded tokens are excluded. Open a model and choose **View sessions** to see just its contribution to each session. Remove the model filter to return to full session totals for that agent.
 
-Session details show the full ID and the recorded activity count. Codex and ZCode count requests, Hermes counts ledger batches and OpenCode counts updates observed by TokenLens. These units differ across agents. When only one model is active, Overview shows its busiest sessions.
+Session details show the full ID and the recorded activity count. Codex, ZCode, Claude Code and DeepSeek Harness count requests, Hermes counts ledger batches and OpenCode counts updates observed by TokenLens. These units differ across agents. When only one model is active, Overview shows its busiest sessions.
 
 **Copy summary** and **Export CSV** use the selected dates, agent and exact model filter. Each CSV row represents a session and model, including the full session ID. Search text only narrows the on-screen list. Choose System, Light or Dark from the menu. TokenLens saves this preference in `tokenlens/appearance` under the Linux user configuration directory or in `%LOCALAPPDATA%\TokenLens\appearance` on Windows.
 
@@ -96,10 +96,14 @@ On Windows, `~` means `%USERPROFILE%`. A custom `CODEX_HOME` points to the folde
 | Hermes | ~/.hermes/state.db and profiles/*/state.db | Sum usage ledger batches at their last recorded timestamp. Input already excludes the cache. |
 | OpenCode | *.db under ~/.local/share/opencode and ~/.config/opencode | Attribute initial counters to session creation and later increases to the update time. Reasoning is separate and included once. Earlier event times are unavailable. |
 | ZCode | ~/.zcode/cli/db/db.sqlite | Subtract cache reads from gross input before displaying fresh input. Use the request start time for the chart. |
+| Claude Code | ~/.claude/projects/*/*.jsonl | Sum per-request usage on assistant lines. Input excludes the cache; cache reads and cache writes are separate counters. Reasoning is recorded but belongs to output. |
+| DeepSeek Harness | ~/.dsh/sessions/*/*/session.v*.jsonl.zstd | Sum per-request usage on assistant/message lines from the compressed session file. Input excludes the cache; cache reads and cache writes are separate counters. No reasoning counter exists. |
 
 The four breakdown categories add to the total. Output includes reasoning in the overview. The detail view and CSV preserve the individual counters from each source. A current-day comparison uses yesterday through the same local minute. Historical and multi-day ranges compare with the preceding calendar period.
 
 Codex usage reflects available local rollout records. Remote-only work, deleted logs and sessions without token events cannot be reconstructed. These numbers measure recorded tokens and do not estimate plan allowance, billing or time remaining. A scan follows moves between active and archived directories and excludes inherited usage from forks and resumed subagents.
+
+Claude Code compacts old transcripts: once it does, the compacted requests are no longer in the transcript and their days leave the cache. DeepSeek Harness reads compressed sessions and needs zstd support (built into Python 3.14, or the `zstandard` package). Its session files carry no reasoning counter, and title generation records no token counters.
 
 TokenLens skips unchanged Codex files and normally reads just the added records in growing logs. It saves the last counters, model, file size and a fingerprint to resume. If you manually edit earlier lines inside a log, use **Full rescan** to rebuild its history. The doctor command checks file metadata, while normal panel and dashboard refreshes leave the rollout directories alone.
 

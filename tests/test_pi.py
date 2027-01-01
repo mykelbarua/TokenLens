@@ -159,7 +159,7 @@ class TestPi(TlTest):
         self.assertEqual(stats.anomalies.get("invalid_timestamp"), 1)
 
     def test_discovery_honors_custom_roots_and_home_isolation(self):
-        default = self.path("home/.pi/agent/sessions")
+        default = str(Path(self.path("home/.pi/agent/sessions")))
         custom = self.path("custom-sessions")
         agent = self.path("custom-agent")
         for root in (default, custom, os.path.join(agent, "sessions")):
@@ -175,7 +175,7 @@ class TestPi(TlTest):
                                      "PI_CODING_AGENT_SESSION_DIR": custom}):
             self.assertEqual(self.pi.discover(), [default])
         self.assertEqual(self.pi.missing(self.path("absent"))[0][:2],
-                         ("pi", self.path("absent/.pi/agent/sessions")))
+                         ("pi", str(Path(self.path("absent/.pi/agent/sessions")))))
 
     def test_discovery_reads_global_session_dir_and_expands_isolated_home(self):
         # getSessionDir() normalizes the scalar global setting; an env source

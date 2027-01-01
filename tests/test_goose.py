@@ -104,9 +104,10 @@ class TestGoose(TlTest):
         self.assertEqual(self.usage("goose"),
                          [("s", "(unknown)", "2026-06-01", 0, 0, 8, 1, 0, 9, 1)])
 
+    @patch("tl.goose.sys.platform", "linux")
     def test_discovery_uses_source_override_and_ignores_it_for_isolated_home(self):
-        isolated = self.path("home/.local/share/goose/sessions/sessions.db")
-        custom = self.path("goose-root/data/sessions/sessions.db")
+        isolated = str(Path(self.path("home/.local/share/goose/sessions/sessions.db")))
+        custom = str(Path(self.path("goose-root/data/sessions/sessions.db")))
         for path in (isolated, custom):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             open(path, "w").close()
@@ -118,11 +119,11 @@ class TestGoose(TlTest):
                                      "TOKENLENS_HOME": self.path("home")}):
             self.assertEqual(self.goose.discover(), [isolated])
         self.assertEqual(self.goose.missing(self.path("absent"))[0][:2],
-            ("goose", self.path("absent/.local/share/goose/sessions/sessions.db")))
+            ("goose", str(Path(self.path("absent/.local/share/goose/sessions/sessions.db")))))
 
     def test_platform_data_paths_and_xdg_precedence(self):
-        xdg = self.path("xdg/goose/sessions/sessions.db")
-        win = self.path("roaming/Block/goose/data/sessions/sessions.db")
+        xdg = str(Path(self.path("xdg/goose/sessions/sessions.db")))
+        win = str(Path(self.path("roaming/Block/goose/data/sessions/sessions.db")))
         for path in (xdg, win):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             open(path, "w").close()

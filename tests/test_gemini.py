@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 from tl import gemini
@@ -31,7 +32,7 @@ def message(mid='a', **values):
 
 class TestGemini(TlTest):
     def write(self, rows, name='session.jsonl', tail=''):
-        path = self.path(name)
+        path = str(Path(self.path(name)))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w') as stream:
             stream.writelines(json.dumps(row) + '\n' for row in rows)
@@ -180,12 +181,13 @@ class TestGemini(TlTest):
             self.assertIn(normal, gemini.discover(self.tmp.name))
             with patch.dict(os.environ, {'TOKENLENS_HOME': self.tmp.name}, clear=False):
                 self.assertEqual(gemini.discover(), [normal])
-            with patch.dict(os.environ, {'TOKENLENS_HOME': '', 'HOME': self.tmp.name}, clear=False):
+            with patch.dict(os.environ, {'TOKENLENS_HOME': '', 'HOME': self.tmp.name,
+                                         'USERPROFILE': self.tmp.name}, clear=False):
                 self.assertEqual(gemini.discover(), [sandbox])
 
     def test_missing_reports_expected_root(self):
         self.assertEqual(gemini.missing(self.tmp.name)[0][:2],
-                         ('gemini', self.path('.gemini/tmp/*/chats')))
+                         ('gemini', str(Path(self.path('.gemini/tmp/*/chats')))))
 
     def test_oversized_record_preserves_existing_cache(self):
         path = self.write([metadata(), message()])

@@ -13,6 +13,7 @@ import importlib
 import json
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from tests.helpers import TlTest
@@ -28,7 +29,7 @@ class TestEditors(TlTest):
         return importlib.import_module("tl.editors")
 
     def write(self, value, name="task-a/ui_messages.json", jsonl=False):
-        path = self.path(name)
+        path = str(Path(self.path(name)))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as stream:
             if jsonl:
@@ -274,7 +275,7 @@ class TestEditors(TlTest):
         ]
         paths = []
         for name in relative:
-            path = os.path.join(home, name)
+            path = str(Path(home, name))
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as stream:
                 stream.write("[]")

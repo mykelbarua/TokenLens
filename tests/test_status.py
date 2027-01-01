@@ -134,11 +134,14 @@ class TestStatus(TlTest):
             (root / 'invalid.jsonl').write_text('not a usage record')
             # The stored fingerprint describes the recursive inventory, so
             # comparing it to the directory stat would falsely mark it changed.
-            self.cache.mark_source(agent, str(root), 123, 456, 1)
+            # Scans store canonical Windows paths, including expanded temp
+            # directory aliases; register the fixture with the same identity.
+            self.cache.mark_source(agent, os.path.realpath(root), 123, 456, 1)
         boom = AssertionError('cache-only status enumerated or read usage logs')
         with mock.patch('os.walk', side_effect=boom), \
                 mock.patch('builtins.open', side_effect=boom):
             payload = json.loads(self.run_status('--json'))
+        self.assertEqual(len(payload['sources']), 2)
         self.assertEqual({s['agent']: s['state'] for s in payload['sources']},
                          {'pi': 'fresh', 'sdk': 'fresh'})
         self.assertFalse(payload['stale'])

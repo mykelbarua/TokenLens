@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 from tl import qwen
@@ -28,7 +29,7 @@ def record(uid='a', **values):
 
 class TestQwen(TlTest):
     def write(self, rows, name='session.jsonl', tail=''):
-        path = self.path(name)
+        path = str(Path(self.path(name)))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w') as stream:
             stream.writelines(json.dumps(row) + '\n' for row in rows)
@@ -185,7 +186,7 @@ class TestQwen(TlTest):
 
     def test_missing_reports_expected_root(self):
         self.assertEqual(qwen.missing(self.tmp.name)[0][:2],
-                         ('qwen', self.path('.qwen/projects/*/chats/*.jsonl')))
+                         ('qwen', str(Path(self.path('.qwen/projects/*/chats/*.jsonl')))))
 
     def test_oversized_record_preserves_existing_cache(self):
         path = self.write([record()])

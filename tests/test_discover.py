@@ -1,6 +1,7 @@
 """Discovery tests: fake HOME trees, found + missing reporting."""
 import os
 import unittest
+from contextlib import chdir
 from unittest.mock import patch
 
 from tl import discover
@@ -14,7 +15,7 @@ class TestDiscover(unittest.TestCase):
         self.home = self.tmp.name
 
     def touch(self, rel):
-        p = os.path.join(self.home, rel)
+        p = os.path.normpath(os.path.join(self.home, rel))
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as f:
             f.write("")
@@ -75,7 +76,7 @@ class TestDiscover(unittest.TestCase):
         self.assertEqual(sum(agent == 'opencode' for agent, *_ in missing), 1)
 
     def test_finds_claude_parent_and_documented_subagents_only(self):
-        self.touch(".claude/projects/-enc/session-a.jsonl")
+        parent = self.touch(".claude/projects/-enc/session-a.jsonl")
         child = self.touch(".claude/projects/-enc/session-a/subagents/agent-child.jsonl")
         self.touch(".claude/projects/-enc/.hidden.jsonl")
         self.touch(".claude/projects/-enc/memory/summary.jsonl")  # artifact subdir
@@ -83,8 +84,7 @@ class TestDiscover(unittest.TestCase):
         self.touch(".claude/projects/-enc/session-a/subagents/notes.jsonl")
         self.touch(".claude/projects/-enc/session-a/tool-results/result.jsonl")
         files = discover.claude_files(self.home)
-        self.assertEqual(set(files), {child, os.path.join(
-            self.home, '.claude/projects/-enc/session-a.jsonl')})
+        self.assertEqual(set(files), {child, parent})
 
     def test_claude_config_override_and_isolated_homes(self):
         custom = self.touch('custom [config]/projects/-enc/session.jsonl')
@@ -110,11 +110,14 @@ class TestDiscover(unittest.TestCase):
 
     def test_claude_override_expands_tilde_and_relative_paths(self):
         custom = self.touch('config/projects/-enc/session.jsonl')
-        for config in ('~/config', os.path.relpath(os.path.join(self.home, 'config'))):
-            with self.subTest(config=config), patch.dict(
-                    os.environ, CLAUDE_CONFIG_DIR=config, TOKENLENS_HOME='',
-                    HOME=self.home, USERPROFILE=self.home):
-                self.assertEqual(discover.claude_files(), [custom])
+        # Windows runners may check out the repo and create temp homes on
+        # different drives; relative config paths need a same-drive cwd.
+        with chdir(self.home):
+            for config in ('~/config', os.path.relpath(os.path.join(self.home, 'config'))):
+                with self.subTest(config=config), patch.dict(
+                        os.environ, CLAUDE_CONFIG_DIR=config, TOKENLENS_HOME='',
+                        HOME=self.home, USERPROFILE=self.home):
+                    self.assertEqual(discover.claude_files(), [custom])
 
     def test_finds_dsh_zstd_sessions(self):
         self.touch(".dsh/sessions/--home--/session-1/session.v4.jsonl.zstd")

@@ -70,11 +70,13 @@ class TestGeminiMigration(TlTest):
     def test_invalid_migration_keeps_legacy_until_successful_retry(self):
         self.write(self.legacy)
         self.assertEqual(self.scan()[0], 0)
+        legacy_source, = self.cache.con.execute(
+            "SELECT path FROM sources WHERE agent='gemini'").fetchone()
         before = self.usage('gemini')
         self.write(self.current, valid=False)
         self.assertEqual(self.scan()[0], 2)
         self.assertEqual(self.usage('gemini'), before)
-        self.assertIsNotNone(self.cache.source_state('gemini', self.legacy))
+        self.assertIsNotNone(self.cache.source_state('gemini', legacy_source))
         self.write(self.current)
         self.assertEqual(self.scan()[0], 0)
         self.assert_single_history(os.path.realpath(self.current) if os.name == 'nt'

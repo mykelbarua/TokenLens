@@ -54,6 +54,8 @@ A Pi fork copies prior entries into another session file. The collector builds
 an ancestry graph from headers inside the selected source and scans ancestors
 before descendants. It deduplicates an entry only within that ancestry family
 using its ID, parent ID, type, usage kind, timestamp, model and token counters.
+Parent IDs resolve through label entries: Pi's branched-session operation
+removes labels and re-chains the copied path, which does not create new usage.
 Short entry IDs reused in unrelated sessions, or reused with different counters,
 remain separate calls. Copies are attributed to the earliest available ancestor
 that contains them. Orphan siblings sharing the same parent path form one
@@ -121,6 +123,10 @@ the event. Null counters become zero with a diagnostic; negative counters are
 clamped with a diagnostic. Goose additionally diagnoses cache subsets exceeding
 gross input. `ScanStats.rows` counts candidate usage records, including invalid
 and duplicate records; cached `events` counts accepted, deduplicated calls.
+Each accepted source's cumulative counters, canonical total and event count
+must stay below `2**63`, across all days and aggregation batches. A larger
+source fails the entire replacement and preserves the last good cache, keeping
+SQLite's per-source report sums as integers.
 
 Validation on January 1, 2027:
 

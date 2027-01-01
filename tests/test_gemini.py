@@ -136,6 +136,18 @@ class TestGemini(TlTest):
         self.assertEqual(self.usage('gemini')[0][8:], (135, 1))
         self.assertEqual(stats.anomalies.get('incomplete_tail'), 1)
 
+    def test_incomplete_migration_preserves_unregistered_legacy_cache(self):
+        legacy = self.write([metadata(messages=[message()])], name='session.json')
+        gemini.scan(self.cache, legacy)
+        before = self.usage('gemini')
+        current = self.write([metadata()], tail='{"id":"unfinished"')
+        with self.assertRaisesRegex(SchemaError, 'incomplete'):
+            gemini.scan(self.cache, current)
+        self.assertEqual(self.usage('gemini'), before)
+        self.assertEqual(self.cache.con.execute(
+            "SELECT source,provider_total FROM provider_usage WHERE agent='gemini'"
+        ).fetchall(), [(legacy, 141)])
+
     def test_complete_invalid_record_preserves_existing_cache(self):
         path = self.write([metadata(), message()])
         gemini.scan(self.cache, path)

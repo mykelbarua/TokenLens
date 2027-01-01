@@ -4,6 +4,8 @@ import os
 import sqlite3
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest.mock import patch
 
 from tests.test_dsh import HAVE_ZSTD, _compress
@@ -12,6 +14,131 @@ from tests.test_zcode import zcode_db
 from tl.cli import _scan_one
 from tl.db import file_state
 from tests.helpers import TlTest
+
+
+class TestGeminiMigration(TlTest):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.path('.gemini/tmp/project/chats')
+        os.makedirs(self.directory)
+        self.legacy = os.path.join(self.directory, 'session.json')
+        self.current = self.legacy + 'l'
+
+    def write(self, path, valid=True):
+        import json
+        from tests.test_gemini import metadata, message
+        with open(path, 'w') as stream:
+            if not valid:
+                stream.write('{broken}\n')
+            elif path.endswith('.json'):
+                json.dump(metadata(messages=[message()]), stream)
+            else:
+                stream.writelines(json.dumps(row) + '\n' for row in
+                                  (metadata(), message()))
+
+    def scan(self):
+        from tl.cli import main
+        out = StringIO()
+        with patch.dict(os.environ, TOKENLENS_HOME=self.tmp.name,
+                        TOKENLENS_CACHE=self.cache.path), redirect_stdout(out):
+            code = main(['scan', '--quiet'])
+        return code, out.getvalue()
+
+    def assert_single_history(self, source):
+        self.assertEqual(self.cache.con.execute(
+            "SELECT SUM(total),SUM(events) FROM usage WHERE agent='gemini'"
+        ).fetchone(), (135, 1))
+        for table, column in (('usage', 'source'), ('usage_hour', 'source'),
+                              ('usage_minute', 'source'), ('provider_usage', 'source'),
+                              ('sources', 'path')):
+            self.assertEqual(self.cache.con.execute(
+                f"SELECT DISTINCT {column} FROM {table} WHERE agent='gemini'"
+            ).fetchall(), [(source,)])
+
+    def test_legacy_history_is_retired_after_migration_including_path_alias(self):
+        self.write(self.legacy)
+        alias = os.path.join(self.directory, '.', 'session.json')
+        self.assertEqual(_scan_one(self.cache, 'gemini', alias)[0], 'scanned')
+        self.write(self.current)
+        code, out = self.scan()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('[MISS]', out)
+        self.assert_single_history(os.path.realpath(self.current) if os.name == 'nt'
+                                   else self.current)
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_invalid_migration_keeps_legacy_until_successful_retry(self):
+        self.write(self.legacy)
+        self.assertEqual(self.scan()[0], 0)
+        before = self.usage('gemini')
+        self.write(self.current, valid=False)
+        self.assertEqual(self.scan()[0], 2)
+        self.assertEqual(self.usage('gemini'), before)
+        self.assertIsNotNone(self.cache.source_state('gemini', self.legacy))
+        self.write(self.current)
+        self.assertEqual(self.scan()[0], 0)
+        self.assert_single_history(os.path.realpath(self.current) if os.name == 'nt'
+                                   else self.current)
+
+    def test_unchanged_current_source_retires_a_leftover_legacy_cache(self):
+        self.write(self.legacy)
+        self.write(self.current)
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.current)[0], 'scanned')
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.legacy)[0], 'scanned')
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.current)[0], 'skipped')
+        self.assert_single_history(self.current)
+
+    def test_incomplete_migration_keeps_legacy_until_complete_retry(self):
+        import json
+        from tests.test_gemini import metadata, message
+        self.write(self.legacy)
+        alias = os.path.join(self.directory, '.', 'session.json')
+        self.assertEqual(_scan_one(self.cache, 'gemini', alias)[0], 'scanned')
+        before = self.usage('gemini')
+        with open(self.current, 'w') as stream:
+            stream.write(json.dumps(metadata()) + '\n' + json.dumps(message())[:30])
+        for _ in range(2):
+            code, out = self.scan()
+            self.assertEqual(code, 2, out)
+            self.assertIn('incomplete', out)
+            self.assertEqual(self.usage('gemini'), before)
+            self.assertIsNotNone(self.cache.source_state('gemini', alias))
+            self.assertEqual(self.cache.con.execute(
+                "SELECT source,provider_total FROM provider_usage WHERE agent='gemini'"
+            ).fetchall(), [(alias, 141)])
+        self.write(self.current)
+        self.assertEqual(self.scan()[0], 0)
+        self.assert_single_history(os.path.realpath(self.current) if os.name == 'nt'
+                                   else self.current)
+
+    def test_unchanged_incomplete_current_source_keeps_leftover_legacy(self):
+        import json
+        from tests.test_gemini import metadata
+        with open(self.current, 'w') as stream:
+            stream.write(json.dumps(metadata()) + '\n{"id":"unfinished"')
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.current)[0], 'scanned')
+        self.write(self.legacy)
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.legacy)[0], 'scanned')
+        before = self.usage('gemini')
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.current)[0], 'schema-error')
+        self.assertEqual(self.usage('gemini'), before)
+        self.assertIsNotNone(self.cache.source_state('gemini', self.legacy))
+        self.write(self.current)
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.current)[0], 'scanned')
+        self.assert_single_history(self.current)
+
+    def test_failed_retirement_rolls_back_current_and_preserves_legacy(self):
+        self.write(self.legacy)
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.legacy)[0], 'scanned')
+        self.write(self.current)
+        self.cache.con.execute(
+            "CREATE TRIGGER reject_retirement BEFORE DELETE ON sources "
+            "WHEN OLD.agent='gemini' BEGIN SELECT RAISE(ABORT,'test failure'); END")
+        self.assertEqual(_scan_one(self.cache, 'gemini', self.current)[0], 'schema-error')
+        self.assertEqual(self.usage('gemini')[0][8:], (135, 1))
+        self.assertEqual(self.cache.con.execute(
+            "SELECT source FROM provider_usage WHERE agent='gemini'"
+        ).fetchall(), [(self.legacy,)])
 
 
 def oc_db(path):

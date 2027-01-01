@@ -8,7 +8,7 @@ import math
 import os
 import sys
 
-from .collector_utils import BATCH, PROGRESS_EVERY, UNKNOWN, ScanStats, SchemaError, minute_of
+from .collector_utils import BATCH, PROGRESS_EVERY, UNKNOWN, ScanStats, SchemaError, SourceTotals, minute_of
 from .db import ro_open
 
 NEED = ("session_id", "created_timestamp", "model", "input_tokens",
@@ -86,6 +86,7 @@ def _counters(values, stats):
 
 def _batches(cursor, stats, progress):
     report = 0
+    totals = SourceTotals()
     while rows := cursor.fetchmany(BATCH):
         daily, hours, minutes = {}, {}, {}
         last_ts = None
@@ -102,6 +103,7 @@ def _batches(cursor, stats, progress):
                 stats.bump("invalid_timestamp")
                 continue
             total = sum(counters[:4])
+            totals.add(counters, total)
             key = (str(sid) if sid is not None else UNKNOWN, model or UNKNOWN, minute[:10])
             values = daily.setdefault(key, [0] * 7)
             for index, value in enumerate((*counters, total, 1)):

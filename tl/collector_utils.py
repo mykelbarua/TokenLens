@@ -12,6 +12,21 @@ class SchemaError(Exception):
     """Source DB lacks the tables/columns TokenLens accounts from."""
 
 
+class SourceTotals:
+    """Keep accepted source sums inside SQLite's signed integer range."""
+
+    def __init__(self):
+        self.values = [0] * 8
+
+    def add(self, counters, total, provider_total=0):
+        # Normalized values are nonnegative, so source sums also bound every
+        # daily bucket, batch, report window and subset within this source.
+        for index, value in enumerate((*counters, total, 1, provider_total)):
+            self.values[index] += value
+            if self.values[index] >= 2**63:
+                raise SchemaError("usage aggregate exceeds the supported range")
+
+
 class ScanStats:
     def __init__(self):
         self.rows = 0

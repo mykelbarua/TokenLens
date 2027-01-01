@@ -11,7 +11,7 @@ import os
 import stat
 from datetime import datetime
 
-from .collector_utils import BATCH, MAX_RECORD, PROGRESS_EVERY, UNKNOWN, ScanStats, SchemaError, minute_of
+from .collector_utils import BATCH, MAX_RECORD, PROGRESS_EVERY, UNKNOWN, ScanStats, SchemaError, SourceTotals, minute_of
 
 FIELDS = ("input", "output", "cacheRead", "cacheWrite", "reasoning")
 
@@ -205,10 +205,23 @@ def _counters(usage, stats):
     return values
 
 
+def _parent_without_labels(parent, labels):
+    seen = set()
+    while isinstance(parent, str) and parent in labels and parent not in seen:
+        seen.add(parent)
+        parent = labels[parent]
+    return parent
+
+
 def _events(path, snapshot, header, stats):
     model = UNKNOWN
+    labels = {}
     for row in _records(path, snapshot, header, stats):
         kind = row.get("type")
+        if kind == "label":
+            if isinstance(row.get("id"), str) and row["id"]:
+                labels[row["id"]] = row.get("parentId")
+            continue
         if kind == "model_change":
             model = _name(row.get("modelId"), model)
             continue
@@ -243,7 +256,9 @@ def _events(path, snapshot, header, stats):
             # IDs are only eight hex digits and unique within one session.
             # Include the original event details to preserve colliding new
             # calls, and scope the set to its verified parentSession family.
-            value = (row["id"], row.get("parentId"), kind, row.get("kind"),
+            # createBranchedSession strips labels and rewrites parent IDs.
+            parent = _parent_without_labels(row.get("parentId"), labels)
+            value = (row["id"], parent, kind, row.get("kind"),
                      stamp, event_model, counters)
             identity = hashlib.blake2b(json.dumps(value, sort_keys=True).encode(),
                                        digest_size=24).digest()
@@ -254,6 +269,7 @@ def _events(path, snapshot, header, stats):
 
 def _batches(files, stats, progress):
     daily, hours, minutes = {}, {}, {}
+    totals = SourceTotals()
     family, seen, last_ts, count, report = None, set(), None, 0, 0
     for current, path, snapshot, header in files:
         if current != family:
@@ -270,6 +286,7 @@ def _batches(files, stats, progress):
             # Pi input is net; cacheWrite1h and reasoning are subsets of
             # cacheWrite and output, respectively, so neither is added.
             total = sum(counters[:4])
+            totals.add(counters, total)
             values = daily.setdefault((sid, model, minute[:10]), [0] * 7)
             for index, value in enumerate((*counters, total, 1)):
                 values[index] += value

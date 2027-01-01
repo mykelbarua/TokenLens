@@ -186,6 +186,16 @@ class TestUsageImport(TlTest):
                 self.assertFalse(ok)
                 self.assertIn('duplicate', detail)
 
+    def test_unpaired_surrogates_in_metadata_are_rejected(self):
+        from tl import usage_import
+        for field in ('event_id', 'harness', 'session_id', 'model', 'timestamp'):
+            for surrogate in ('\ud800', '\udfff'):
+                with self.subTest(field=field, surrogate=repr(surrogate)):
+                    path = self.write('invalid-text.jsonl', [event(**{field: surrogate})])
+                    ok, detail, _ = usage_import.check_file(path)
+                    self.assertFalse(ok)
+                    self.assertIn('UTF-8', detail)
+
     def test_import_command_validates_copies_and_scans_without_message_content(self):
         from tl import discover
         path = self.write('export.jsonl', [event()])

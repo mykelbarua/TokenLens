@@ -16,7 +16,7 @@ import os
 from contextlib import nullcontext
 from datetime import datetime
 
-from .collector_utils import MAX_RECORD, SchemaError, ScanStats, UNKNOWN, minute_of
+from .collector_utils import MAX_RECORD, SchemaError, ScanStats, SourceTotals, UNKNOWN, minute_of
 
 LEGACY_LIMIT = 64 * 1024 * 1024
 
@@ -147,6 +147,7 @@ def _aggregate(path):
     stats = ScanStats()
     sid, messages = _load(path, stats)
     daily, hours, minutes, last_ts, observed = {}, {}, {}, None, []
+    totals = SourceTotals()
     for message_id, row in messages:
         tokens = row['tokens']
         if row['type'] != 'gemini' or tokens is None:
@@ -169,6 +170,7 @@ def _aggregate(path):
             stats.bump('net_input_negative')
         normalized = (max(0, i - cr) + tool, o + r, cr, 0)
         canonical = sum(normalized)
+        totals.add((*normalized, r), canonical, total)
         if canonical != total:
             stats.bump('provider_total_mismatch')
         observed.append((json.dumps([sid, message_id], separators=(',', ':')), total))
@@ -198,6 +200,38 @@ def check(path):
 check_schema = check
 
 
+def retire_legacy(cache, path, stats=None):
+    """Retire a migrated JSON snapshot inside a successful JSONL transaction."""
+    if not os.fspath(path).endswith('.jsonl'):
+        return
+    sibling = os.fspath(path)[:-1]
+    legacy = os.path.normcase(os.path.realpath(sibling))
+    # The literal sibling also covers standalone scans without a registry row.
+    candidates = {sibling}
+    candidates.update(row[0] for row in cache.con.execute(
+        "SELECT path FROM sources WHERE agent='gemini' AND substr(path,-5)='.json'"))
+    tables = ('usage', 'usage_hour', 'usage_minute', 'provider_usage')
+    for previous in candidates:
+        if (not previous.endswith('.json')
+                or os.path.normcase(os.path.realpath(previous)) != legacy):
+            continue
+        if cache.source_state('gemini', previous) is None and not any(
+                cache.con.execute(
+                    f"SELECT 1 FROM {table} WHERE agent='gemini' AND source=? LIMIT 1",
+                    (previous,)).fetchone() for table in tables):
+            continue
+        # Even an unchanged JSONL may have been accepted before its migration
+        # finished. Validate it before discarding the retained legacy snapshot.
+        if stats is None:
+            stats, *_ = _aggregate(path)
+        if stats.anomalies.get('incomplete_tail'):
+            raise SchemaError('Gemini migration is incomplete; kept cached legacy history')
+        for table in tables:
+            cache.con.execute(f"DELETE FROM {table} WHERE agent='gemini' AND source=?",
+                              (previous,))
+        cache.con.execute("DELETE FROM sources WHERE agent='gemini' AND path=?", (previous,))
+
+
 def scan(cache, path, progress=None):
     stats, daily, hours, minutes, last_ts, observed = _aggregate(path)
     with nullcontext() if cache._batch else cache.source_transaction():
@@ -207,6 +241,7 @@ def scan(cache, path, progress=None):
         cache.con.executemany(
             'INSERT INTO provider_usage(agent,source,event_id,provider_total) VALUES(?,?,?,?)',
             (('gemini', path, event_id, total) for event_id, total in observed))
+        retire_legacy(cache, path, stats)
     if progress:
         progress(f'  gemini … {stats.rows} usage events')
     return stats

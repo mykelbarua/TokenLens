@@ -61,6 +61,10 @@ def _record(value):
         item = value[key]
         if not isinstance(item, str) or not item.strip() or len(item) > 1024:
             raise SchemaError('invalid usage event identity or timestamp')
+        try:
+            item.encode('utf-8')
+        except UnicodeEncodeError:
+            raise SchemaError('usage event identity and timestamp must be valid UTF-8 strings') from None
     if not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', value['harness']):
         raise SchemaError('harness must be a lowercase slug of at most 64 characters')
     for key in ('input_includes_cache', 'output_includes_reasoning'):

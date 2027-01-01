@@ -23,7 +23,7 @@ import os
 from contextlib import nullcontext
 from datetime import datetime
 
-from .collector_utils import MAX_RECORD, SchemaError, ScanStats, UNKNOWN, minute_of
+from .collector_utils import MAX_RECORD, SchemaError, ScanStats, SourceTotals, UNKNOWN, minute_of
 
 
 def _runtime(home=None):
@@ -135,6 +135,7 @@ def _aggregate(path):
     if not records:
         raise SchemaError('no Qwen Code records')
     daily, hours, minutes, last_ts, providers, observed = {}, {}, {}, None, {}, []
+    totals = SourceTotals()
     for key, row in records.items():
         tokens = row['usageMetadata']
         if row['type'] != 'assistant' or tokens is None:
@@ -167,6 +168,7 @@ def _aggregate(path):
         output = _output(i, o, r, tool, total, _provider(key, records, providers), stats)
         normalized = (max(0, i - cr) + tool, output, cr, 0)
         canonical = sum(normalized)
+        totals.add((*normalized, r), canonical, total)
         if canonical != total:
             stats.bump('provider_total_mismatch')
         observed.append((json.dumps(key, separators=(',', ':')), total))

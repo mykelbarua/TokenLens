@@ -133,6 +133,40 @@ class TestImportCli(TlTest):
         self.assertFalse(os.path.exists(usage_import.root()))
         self.assertEqual(self.usage('sdk'), [])
 
+    def test_unencodable_metadata_is_rejected_before_install_or_cache_changes(self):
+        first = self.write('first.jsonl', [event()])
+        invalid = self.write('invalid.jsonl', [event('req-2', model='\ud800')])
+        self.assertEqual(self.invoke(['import', first])[0], 0)
+        directory = usage_import.root()
+        installed = sorted(os.listdir(directory))
+        before = self.snapshot()
+        source_before = self.cache.source_state('sdk', directory)
+
+        code, out, err = self.invoke(['import', invalid])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, '')
+        self.assertIn('UTF-8', err)
+        self.assertEqual(sorted(os.listdir(directory)), installed)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.cache.source_state('sdk', directory), source_before)
+
+    def test_import_reuses_existing_source_for_an_alias_of_the_directory(self):
+        path = self.write('event.jsonl', [event()])
+        self.assertEqual(self.invoke(['import', path])[0], 0)
+        directory = usage_import.root()
+        before = self.snapshot()
+
+        with patch.dict(os.environ, TOKENLENS_HOME=os.path.join(self.tmp.name, '.')):
+            self.assertNotEqual(usage_import.root(), directory)
+            self.assertTrue(os.path.samefile(usage_import.root(), directory))
+            self.assertEqual(self.invoke(['import', path])[0], 0)
+
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.cache.con.execute(
+            "SELECT path FROM sources WHERE agent='sdk'").fetchall(), [(directory,)])
+        self.assertEqual(self.usage('sdk')[0][8:], (125, 1))
+
     def test_isolated_home_ignores_import_directory_override(self):
         path = self.write('event.jsonl', [event()])
         other = self.path('external-imports')

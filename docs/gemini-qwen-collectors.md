@@ -19,6 +19,13 @@ runtime overrides and uses `<home>/.gemini` or `<home>/.qwen`. Qwen's older
 recorder comments mention `tmp`, but the pinned executable storage code uses
 `projects`; this collector does not guess at an old `tmp` schema.
 
+When Gemini migrates a legacy `.json` conversation to its sibling `.jsonl`, a
+successful JSONL scan atomically retires the old cached snapshot and provider
+totals. A failed migration scan keeps the legacy cache until a successful retry.
+An incomplete trailing JSONL record defers migration and preserves that cache.
+An unchanged, previously validated JSONL scan also clears leftover legacy cache
+entries, including registered path aliases. Source files are never removed.
+
 ## Gemini replay and counters
 
 Gemini JSONL is an editable conversation replay log, rather than a request
@@ -107,6 +114,10 @@ the JSON pair `[sessionId, messageId]`. Gemini uses message `id`; Qwen uses
 rollups. Gemini provider rows follow the surviving replay too.
 
 Counters must be nonnegative integers; booleans are rejected. Usage records
+must keep source-wide sums of every normalized counter, canonical total, event
+count and observed provider total below `2**63`, including across days. A
+larger source fails without replacing the last good cache; SQLite report sums
+within the source therefore remain integers. Usage records
 need a valid timestamp; buckets follow TokenLens's local timezone. JSONL
 records are limited to 2 MiB and legacy Gemini JSON to 64 MiB. An incomplete
 malformed final JSONL write without a newline is ignored with

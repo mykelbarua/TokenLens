@@ -104,6 +104,28 @@ class TestPi(TlTest):
         self.assertEqual([(r[0], r[8], r[9]) for r in self.usage("pi")],
                          [("fork", 38, 1), ("original", 38, 1), ("unrelated", 38, 1)])
 
+    def test_branched_session_deduplicates_usage_reparented_around_labels(self):
+        # createBranchedSession removes label tree entries and re-chains the
+        # retained path. Neither copied assistant nor compaction is a new call.
+        original = os.path.join(self.root, "original.jsonl")
+        user = {"type": "message", "id": "user", "parentId": None,
+                "timestamp": "2026-06-01T12:00:00Z",
+                "message": {"role": "user", "content": []}}
+        def label(eid, parent):
+            return {"type": "label", "id": eid, "parentId": parent,
+                    "timestamp": "2026-06-01T12:01:00Z", "targetId": "user",
+                    "label": "checkpoint"}
+        first, compact = entry("call"), entry("compact", "compaction")
+        first["parentId"], compact["parentId"] = "label-b", "label-c"
+        write(original, [header("original"), user,
+            label("label-a", "user"), label("label-b", "label-a"), first,
+            label("label-c", "call"), compact])
+        write(os.path.join(self.root, "branch.jsonl"), [header("branch", original),
+            user, {**first, "parentId": "user"}, {**compact, "parentId": "call"}])
+        self.pi.scan(self.cache, self.root)
+        self.assertEqual([(r[0], r[8], r[9]) for r in self.usage("pi")],
+                         [("original", 76, 2)])
+
     def test_orphan_forks_do_not_open_the_parent_outside_source(self):
         outside = write(self.path("outside.jsonl"), [header("outside"), entry("outside-only")])
         write(os.path.join(self.root, "fork.jsonl"), [header("fork", outside), entry()])

@@ -107,6 +107,9 @@ def _scan_one(cache, agent, path, force=False, progress=None):
             prev = cache.source_state(agent, path)
             if (agent != 'codex' and not force and prev and prev[:2] == (mtime, size)
                     and prev[4] == 'ok'):
+                if agent == 'gemini':
+                    from .gemini import retire_legacy
+                    retire_legacy(cache, path)
                 cache.mark_source(agent, path, mtime, size, prev[3])
                 return 'skipped', 'unchanged'
             if agent == 'codex':
@@ -166,7 +169,8 @@ def cmd_import(args):
         print(f'Invalid usage export: {exc}', file=sys.stderr)
         return 2
     with closing(Cache(cache_path())) as cache:
-        status, detail = _scan_one(cache, 'sdk', directory)
+        sources, _ = cache.match_sources([('sdk', directory)])
+        status, detail = _scan_one(cache, *sources[0])
     print(f'[{MARKS[status]}] sdk — {detail}')
     return 0 if status in ('scanned', 'skipped') else 2
 
@@ -246,14 +250,17 @@ def cmd_scan(args):
     print(f"scanning {len(sources)} source(s)"
           + (" [force]" if args.force else "") + "…")
     counts = {k: 0 for k in MARKS}
-    for agent, path in unavailable:
-        counts['missing'] += 1
-        print(f'[MISS] {agent:<9} {_short(path)} — unavailable, kept cached history')
     for agent, path in sources:
         status, detail = _scan_one(cache, agent, path, force=args.force,
                                    progress=progress)
         counts[status] = counts.get(status, 0) + 1
         print(f"[{MARKS[status]}] {agent:<9} {_short(path)} — {detail}")
+    for agent, path in unavailable:
+        # A successful format migration can retire a superseded cache entry.
+        if cache.source_state(agent, path) is None:
+            continue
+        counts['missing'] += 1
+        print(f'[MISS] {agent:<9} {_short(path)} — unavailable, kept cached history')
     dt = time.time() - t0
     errs = counts["schema-error"] + counts["busy"] + counts["missing"]
     print(f"scan done in {dt:.1f}s — scanned={counts['scanned']}"

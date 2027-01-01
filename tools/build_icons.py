@@ -70,6 +70,23 @@ def fallback_icon(agent):
 SKIP_PARTS = {"node_modules", ".git", "cache", "pruned", "backups",
               "chromium-1208", "chromium-1248", "chromium-1254"}
 
+# Bundled artwork for agents whose own install ships no icon. Checked before
+# desktop themes and install dirs; provenance is recorded in tl/icons.py.
+# claude.png is the official Claude mark (claude.ai/favicon.svg, 2027-01-01),
+# rasterized at 256 px with ImageMagick; claude.svg is kept beside it as the
+# original vector so the raster can be regenerated.
+BUNDLED = {
+    "claude": os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "icons", "claude.png"),
+}
+
+
+def find_bundled(agent):
+    path = BUNDLED.get(agent)
+    if path and os.path.isfile(path):
+        return path
+    return None
+
 
 def desktop_icons():
     """{icon_name: (desktop_file, name_line)} from .desktop files whose
@@ -189,6 +206,10 @@ def main():
             src = find_in_install_dirs(agent)
             if src:
                 via = f"install-dir scan of {INSTALL_DIRS[agent]}"
+        if src is None:
+            src = find_bundled(agent)
+            if src:
+                via = f"bundled tools/icons/{os.path.basename(src)}"
         if src is None:
             if agent in FALLBACKS:
                 data, original = fallback_icon(agent)
